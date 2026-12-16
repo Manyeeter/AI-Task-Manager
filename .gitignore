@@ -1,0 +1,39 @@
+# Python caches, bytecode, and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Qt / QML compiled caches and build artifacts
+*.qmlc
+*.jsc
+*.qm
+build/
+
+# Sensitive files and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Runtime state, logs, and temporary files
+*.log
+*.tmp
+*.bak
+jobs/
+runtime.json
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store

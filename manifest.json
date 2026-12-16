@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "manyeeter.tasks",
+  "name": "Tasks",
+  "version": "1.0.0",
+  "author": "manyeeter",
+  "license": "MIT",
+  "description": "Task queue for AI agents: add, edit, delete and prioritise tasks; agents pick the work that fits them best.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Tasks",
+    "description": "Task queue for AI agents with Low, Medium and High priority.",
+    "category": "AI",
+    "aliases": [
+      "todo",
+      "tasks"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
