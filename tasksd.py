@@ -317,7 +317,10 @@ def _file_sig(path: Path) -> tuple:
 def load_agents() -> dict:
     defaults = {"limitThreshold": 0.85, "pollSeconds": 1.5, "idlePollSeconds": 5.0,
                 "maxAttempts": 4, "defaultTimeoutSec": 1800, "limitCooldownSec": 900,
-                "retryFailedCooldownSec": 120, "requireResultFile": True,
+                "authCooldownSec": 3600, "retryFailedCooldownSec": 120,
+                "retryBackoffBaseSec": 10, "retryBackoffMaxSec": 300,
+                "requireResultFile": True, "autoSummarizeResult": False,
+                "promptMode": "auto", "includeBusInstructions": "first-run",
                 "allowConcurrentWorkdir": False, "clearOnReboot": True,
                 "retainCompletedHours": 0, "maxCompleted": 0,
                 "notifications": False, "agents": []}
@@ -593,7 +596,8 @@ def ensure_boot_id_recorded() -> bool:
 
 def new_task(store: dict, title: str, notes: str = "", priority: str = "medium",
              workdir: str = "", parent_id: str = "", order: float | None = None,
-             status: str = "queued", pinned_agent: str = "", model: str = "") -> dict:
+             status: str = "queued", pinned_agent: str = "", model: str = "",
+             allow_bus: bool = False) -> dict:
     if priority not in PRIORITY_RANK:
         priority = "medium"
     if status not in ("queued", "paused"):
@@ -628,6 +632,8 @@ def new_task(store: dict, title: str, notes: str = "", priority: str = "medium",
         task["pinnedAgent"] = pinned_agent.strip()
     if model.strip():
         task["model"] = model.strip()
+    if allow_bus:
+        task["allowBus"] = True
     store["tasks"].append(task)
     return task
 
@@ -859,28 +865,92 @@ def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
     return best[1] if best else None
 
 
-def build_prompt(task: dict, job: Path, handlers: list, agent_id: str = "") -> str:
+def _has_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and bool(path.read_text(errors="replace").strip())
+    except OSError:
+        return False
+
+
+def build_prompt(task: dict, job: Path, handlers: list, agent_id: str = "",
+                 cfg: dict | None = None) -> str:
     notes = task.get("notes", "").strip() or "(none)"
     may_split = not task.get("parentId")
+    has_progress = _has_nonempty_file(job / "progress.md")
+    is_resume = (
+        has_progress
+        or int(task.get("attempts", 0)) >= 1
+        or int(task.get("handoffs", 0)) > 0
+        or bool(handlers)
+    )
+    prompt_mode = str((cfg or {}).get("promptMode") or "auto").strip().lower()
+    if prompt_mode not in ("auto", "full", "lean"):
+        prompt_mode = "auto"
+    use_lean = (prompt_mode == "lean") or (prompt_mode == "auto" and is_resume)
+
+    bus_policy = str((cfg or {}).get("includeBusInstructions") or "first-run").strip().lower()
+    if bus_policy not in ("always", "first-run", "never"):
+        bus_policy = "first-run"
+    include_bus = (
+        bool(task.get("allowBus"))
+        or bus_policy == "always"
+        or (bus_policy == "first-run" and not is_resume)
+    )
+
+    empty_result_warning = ""
+    if task.get("lastErrorClass") == "empty_result":
+        empty_result_warning = (
+            f"IMPORTANT: A previous attempt exited 0 without writing {job / 'result.md'}. "
+            f"You MUST write a non-empty summary to {job / 'result.md'} before exiting.\n"
+        )
+
+    split_example = '{"subtasks": [{"title": "...", "notes": "...", "priority": "low|medium|high"}]}'
+    bus = str(PLUGIN_DIR / "agentbus.py")
+    me = agent_id or "<agent-id>"
+    teamwork = ""
+    if include_bus:
+        teamwork = (
+            "Teamwork (optional, use when it makes the task faster or more accurate):\n"
+            f"- Ask another agent a question and read its reply: python3 {bus} ask --agent opencode --model opencode/big-pickle --prompt \"...\"\n"
+            f"- Run several agents or models in parallel: python3 {bus} session start --agent agy --model gemini-4-hydrogen-high --prompt \"...\"\n"
+            f"  Then: python3 {bus} session list | session wait <id> | session output <id> | session kill <id>\n"
+            f"- Send a message to another agent: python3 {bus} send {me} <agent-id> \"text\" (use * to broadcast)\n"
+            f"- Read your messages: python3 {bus} inbox {me}\n"
+            f"- List agents and their models: python3 {bus} agents\n"
+            "  Freebuff picks its own model; agy and opencode accept --model. Parallel sessions may work in the same folder, so give each session its own files or tell it not to edit shared files.\n"
+        )
+
+    if use_lean:
+        handoff_line = f"Handed over by: {', '.join(handlers)}.\n" if handlers else ""
+        split_rule = (
+            f"2. If too large, write {job / 'split.json'} with {split_example} and stop.\n"
+            if may_split else
+            "2. Subtask of a larger task: complete it yourself; do not split.\n"
+        )
+        return (
+            "Resume this task from the AI task queue.\n"
+            f"Task id: {task['id']} | Priority: {task['priority']}\n"
+            f"Title: {task['title']}\n"
+            f"Notes: {notes}\n"
+            f"Work folder: {task.get('workdir') or str(Path.home())}\n"
+            f"Job folder: {job}\n"
+            f"{handoff_line}"
+            f"{empty_result_warning}"
+            f"Read {job / 'progress.md'} (and {job / 'result.md'} if present) first and continue from there.\n"
+            "Rules:\n"
+            f"1. Append concise progress notes to {job / 'progress.md'}.\n"
+            + split_rule
+            + f"3. Write final summary to {job / 'result.md'} and exit 0.\n"
+            + "4. Do not ask questions; record choices in progress.md.\n"
+            + teamwork
+        )
+
     handoff = ""
     if handlers:
         handoff = (
             "This task was handed over by: " + ", ".join(handlers) + ".\n"
             f"Read {job / 'progress.md'} first if it exists and continue from there.\n"
         )
-    split_example = '{"subtasks": [{"title": "...", "notes": "...", "priority": "low|medium|high"}]}'
-    bus = str(PLUGIN_DIR / "agentbus.py")
-    me = agent_id or "<agent-id>"
-    teamwork = (
-        "Teamwork (optional, use when it makes the task faster or more accurate):\n"
-        f"- Ask another agent a question and read its reply: python3 {bus} ask --agent opencode --model opencode/big-pickle --prompt \"...\"\n"
-        f"- Run several agents or models in parallel: python3 {bus} session start --agent agy --model gemini-4-hydrogen-high --prompt \"...\"\n"
-        f"  Then: python3 {bus} session list | session wait <id> | session output <id> | session kill <id>\n"
-        f"- Send a message to another agent: python3 {bus} send {me} <agent-id> \"text\" (use * to broadcast)\n"
-        f"- Read your messages: python3 {bus} inbox {me}\n"
-        f"- List agents and their models: python3 {bus} agents\n"
-        "  Freebuff picks its own model; agy and opencode accept --model. Parallel sessions may work in the same folder, so give each session its own files or tell it not to edit shared files.\n"
-    )
     return (
         "You are completing one task from an AI task queue on this machine.\n"
         f"Task id: {task['id']}\n"
@@ -889,7 +959,8 @@ def build_prompt(task: dict, job: Path, handlers: list, agent_id: str = "") -> s
         f"Notes: {notes}\n"
         f"Work folder: {task.get('workdir') or str(Path.home())}\n"
         f"Job folder: {job}\n"
-        f"{handoff}\n"
+        f"{handoff}"
+        f"{empty_result_warning}\n"
         "Rules:\n"
         f"1. After each significant step, append a short note to {job / 'progress.md'}\n"
         "   so another agent can continue if you stop.\n"
@@ -1070,7 +1141,7 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
             pass
     handlers = [e.get("agent") for e in task.get("history", [])
                 if str(e.get("event", "")).startswith("handoff") and e.get("agent")]
-    prompt = build_prompt(task, job, handlers, agent_id=agent_id)
+    prompt = build_prompt(task, job, handlers, agent_id=agent_id, cfg=cfg)
     prompt_file = job / "prompt.md"
     prompt_file.write_text(prompt)
     model = resolve_model(
@@ -1618,6 +1689,7 @@ def cmd_add(args) -> int:
             store, args.title, args.notes or "", args.priority or "medium",
             args.workdir or "", status=status, pinned_agent=getattr(args, "agent", "") or "",
             model=getattr(args, "model", "") or "",
+            allow_bus=bool(getattr(args, "allow_bus", False)),
         )
         save_store(store)
     wake_daemon()
@@ -2014,6 +2086,7 @@ def main() -> int:
     p_add.add_argument("--paused", action="store_true")
     p_add.add_argument("--agent", default="")
     p_add.add_argument("--model", default="", help="Model override for the chosen agent")
+    p_add.add_argument("--allow-bus", action="store_true", help="Always include agentbus instructions in prompts")
     p_add.set_defaults(func=cmd_add)
 
     p_edit = sub.add_parser("edit")

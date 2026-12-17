@@ -704,6 +704,48 @@ class TasksdPhase3Tests(unittest.TestCase):
         log_high = (self.state / "jobs" / t_high["id"] / "log.txt").read_text()
         self.assertIn("'--model', 'strong-m'", log_high)
 
+    def test_lean_resume_prompt_reduces_size_and_respects_config(self):
+        job = self.state / "jobs" / "t1"
+        job.mkdir(parents=True)
+        task = {
+            "id": "t1",
+            "title": "Refactor module",
+            "notes": "Keep tests green",
+            "priority": "medium",
+            "workdir": str(self.root),
+            "attempts": 0,
+            "handoffs": 0,
+        }
+        first_prompt = tasksd.build_prompt(task, job, [], agent_id="opencode", cfg={})
+        self.assertIn("Teamwork", first_prompt)
+        self.assertIn("You are completing one task", first_prompt)
+
+        # Retry / progress present switches to lean resume prompt without bus block.
+        (job / "progress.md").write_text("Step 1 completed\n")
+        task["attempts"] = 1
+        resume_prompt = tasksd.build_prompt(task, job, ["freebuff"], agent_id="opencode", cfg={})
+        self.assertNotIn("Teamwork", resume_prompt)
+        self.assertIn("Resume this task", resume_prompt)
+        self.assertIn("progress.md", resume_prompt)
+        self.assertLess(len(resume_prompt), len(first_prompt))
+
+        # allowBus or includeBusInstructions="always" keeps teamwork block.
+        bus_cfg_prompt = tasksd.build_prompt(
+            task, job, [], agent_id="opencode", cfg={"includeBusInstructions": "always"}
+        )
+        self.assertIn("Teamwork", bus_cfg_prompt)
+        task["allowBus"] = True
+        allow_bus_prompt = tasksd.build_prompt(task, job, [], agent_id="opencode", cfg={})
+        self.assertIn("Teamwork", allow_bus_prompt)
+        task.pop("allowBus", None)
+
+        # promptMode="full" forces full template even on retry.
+        full_prompt = tasksd.build_prompt(
+            task, job, [], agent_id="opencode", cfg={"promptMode": "full", "includeBusInstructions": "never"}
+        )
+        self.assertIn("You are completing one task", full_prompt)
+        self.assertNotIn("Teamwork", full_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
