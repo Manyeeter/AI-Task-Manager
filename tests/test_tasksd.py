@@ -613,6 +613,97 @@ class TasksdPhase3Tests(unittest.TestCase):
                 p.terminate()
                 p.wait(timeout=5)
 
+    def test_models_by_complexity_selection_and_config_merge(self):
+        # Config merge preserves modelArgs and modelsByComplexity from user override.
+        base = {
+            "agents": [
+                {
+                    "id": "opencode",
+                    "command": ["opencode", "run", "{prompt}"],
+                    "defaultModel": "opencode/big-pickle",
+                    "modelArgs": ["--model", "{model}"],
+                }
+            ]
+        }
+        override = {
+            "agents": [
+                {
+                    "id": "opencode",
+                    "modelsByComplexity": [
+                        {"min": 1, "max": 2, "model": "opencode/deepseek-v4.1-flash-free"},
+                        {"min": 3, "max": 4, "model": "opencode/big-pickle"},
+                    ],
+                }
+            ]
+        }
+        merged = tasksd.merge_agent_configs(base, override)
+        prof = merged["agents"][0]
+        self.assertEqual(prof["modelArgs"], ["--model", "{model}"])
+        self.assertEqual(tasksd.resolve_model(prof, complexity=1), "opencode/deepseek-v4.1-flash-free")
+        self.assertEqual(tasksd.resolve_model(prof, complexity=3), "opencode/big-pickle")
+        self.assertEqual(tasksd.resolve_model(prof, complexity=5), "opencode/big-pickle")
+        self.assertEqual(
+            tasksd.resolve_model(prof, complexity=1, explicit_model="opencode/flint-v1.1-free"),
+            "opencode/flint-v1.1-free",
+        )
+        # Dict range syntax also works.
+        dict_prof = {
+            "defaultModel": "default-m",
+            "modelsByComplexity": {"1-2": "fast-m", "3": "mid-m", "4-5": "heavy-m"},
+        }
+        self.assertEqual(tasksd.resolve_model(dict_prof, complexity=2), "fast-m")
+        self.assertEqual(tasksd.resolve_model(dict_prof, complexity=3), "mid-m")
+        self.assertEqual(tasksd.resolve_model(dict_prof, complexity=5), "heavy-m")
+
+        # start_task injects the complexity-chosen model into argv and runtime metadata.
+        workdir = self.root / "proj"
+        workdir.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; print('ARGS:', sys.argv[1:]); pathlib.Path(sys.argv[1]).write_text('done\\n')",
+                        "{job_dir}/result.md",
+                        "{prompt}",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "defaultModel": "fallback-m",
+                    "modelArgs": ["--model", "{model}"],
+                    "modelsByComplexity": [
+                        {"min": 1, "max": 2, "model": "cheap-m"},
+                        {"min": 3, "max": 5, "model": "strong-m"},
+                    ],
+                }
+            ]
+        }))
+        store = tasksd.load_store()
+        t_low = tasksd.new_task(store, "Fix typo", workdir=str(workdir))
+        t_high = tasksd.new_task(
+            store,
+            "Full architecture rewrite for distributed security protocol",
+            notes="Careful coding across multiple modules",
+            workdir=str(workdir),
+        )
+        self.assertLessEqual(t_low["complexity"], 2)
+        self.assertGreaterEqual(t_high["complexity"], 3)
+        rt = {"pid": 1, "running": {}, "lastTick": 0, "cooldowns": {}}
+        procs = {}
+        tasksd.start_task(store, t_low, "echoagent", tasksd.load_agents(), rt, procs)
+        procs[t_low["id"]].wait(timeout=5)
+        self.assertEqual(rt["running"][t_low["id"]]["model"], "cheap-m")
+        log_low = (self.state / "jobs" / t_low["id"] / "log.txt").read_text()
+        self.assertIn("'--model', 'cheap-m'", log_low)
+
+        tasksd.start_task(store, t_high, "echoagent", tasksd.load_agents(), rt, procs)
+        procs[t_high["id"]].wait(timeout=5)
+        self.assertEqual(rt["running"][t_high["id"]]["model"], "strong-m")
+        log_high = (self.state / "jobs" / t_high["id"] / "log.txt").read_text()
+        self.assertIn("'--model', 'strong-m'", log_high)
+
 
 if __name__ == "__main__":
     unittest.main()

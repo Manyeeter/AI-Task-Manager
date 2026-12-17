@@ -41,7 +41,6 @@ sys.path.insert(0, str(PLUGIN_DIR))
 import tasksd  # noqa: E402
 
 VALID_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-PLACEHOLDER = re.compile(r"\{(prompt|prompt_file|job_dir|plugin_dir|model)\}")
 MAX_MESSAGE_CHARS = 20000
 
 
@@ -180,23 +179,9 @@ def profile_supports_model(profile: dict) -> bool:
 
 def build_command(profile: dict, *, prompt: str, prompt_file: Path, job_dir: Path,
                   model: str) -> list[str]:
-    subs = {
-        "prompt": prompt,
-        "prompt_file": str(prompt_file),
-        "job_dir": str(job_dir),
-        "plugin_dir": str(PLUGIN_DIR),
-        "model": model,
-    }
-    parts = [str(x) for x in (profile.get("command") or [])]
-    if not parts:
-        return []
-    model_args = [str(x) for x in (profile.get("modelArgs") or [])]
-    if model and model_args:
-        idx = next((i for i, tok in enumerate(parts) if "{prompt}" in tok), len(parts))
-        if parts and idx < len(parts) and parts[idx] == "{prompt}" and idx > 0 and parts[idx - 1].startswith("-"):
-            idx -= 1
-        parts[idx:idx] = model_args
-    return [PLACEHOLDER.sub(lambda m: subs[m.group(1)], tok) for tok in parts]
+    return tasksd.build_command(
+        profile, prompt=prompt, prompt_file=prompt_file, job_dir=job_dir, model=model,
+    )
 
 
 def session_exit_path(sdir: Path) -> Path:
@@ -227,14 +212,14 @@ def _new_session_id() -> str:
 
 
 def start_session(agent: str, model: str, prompt: str, cwd: str,
-                  timeout: float) -> tuple[str, Path]:
+                  timeout: float, complexity: int | None = None) -> tuple[str, Path]:
     agent = check_name(agent, "agent")
     cfg = tasksd.load_agents()
     profile = find_profile(cfg, agent)
     if not profile:
         raise SystemExit(f"Unknown agent: {agent} (see: agentbus.py agents)")
     model_req = (model or "").strip()
-    effective_model = model_req or str(profile.get("defaultModel") or "").strip()
+    effective_model = tasksd.resolve_model(profile, complexity=complexity, explicit_model=model_req)
     supports_model = profile_supports_model(profile)
     if model_req and not supports_model:
         print(f"Note: agent {agent!r} has no model option; requested model "
@@ -381,9 +366,11 @@ def kill_session(sid: str) -> bool:
 
 def cmd_session_start(args) -> int:
     prompt = _resolve_prompt(args)
+    raw_c = int(getattr(args, "complexity", 0) or 0)
     sid, sdir = start_session(
         args.agent, getattr(args, "model", "") or "", prompt,
         getattr(args, "cwd", "") or "", float(getattr(args, "timeout", 0) or 0),
+        complexity=raw_c if raw_c > 0 else None,
     )
     print(json.dumps({
         "id": sid, "agent": args.agent, "log": str(sdir / "output.log"),
@@ -466,9 +453,11 @@ def cmd_session_kill(args) -> int:
 
 def cmd_ask(args) -> int:
     prompt = _resolve_prompt(args)
+    raw_c = int(getattr(args, "complexity", 0) or 0)
     sid, sdir = start_session(
         args.agent, getattr(args, "model", "") or "", prompt,
         getattr(args, "cwd", "") or "", float(getattr(args, "timeout", 0) or 0),
+        complexity=raw_c if raw_c > 0 else None,
     )
     state, sdir = wait_session(sid, float(getattr(args, "timeout", 0) or 0) + 30 if
                                getattr(args, "timeout", 0) else 0)
@@ -498,6 +487,7 @@ def cmd_agents(_args) -> int:
             "enabled": bool(p.get("enabled", True)),
             "defaultModel": p.get("defaultModel", ""),
             "models": p.get("models", []),
+            "modelsByComplexity": p.get("modelsByComplexity", []),
             "supportsModel": profile_supports_model(p),
         })
     print(json.dumps(out, indent=2))
@@ -507,6 +497,7 @@ def cmd_agents(_args) -> int:
 def _add_session_args(p) -> None:
     p.add_argument("--agent", required=True, help="Agent id from agents.json")
     p.add_argument("--model", default="", help="Model for this session (agent default if omitted)")
+    p.add_argument("--complexity", type=int, default=0, help="Optional complexity (1-5) for modelsByComplexity")
     p.add_argument("--prompt", default="", help="Prompt text")
     p.add_argument("--prompt-file", default="", help="Read prompt from a file")
     p.add_argument("--cwd", default="", help="Working directory (default: current)")

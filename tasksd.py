@@ -977,6 +977,82 @@ def exit_file(task_id: str) -> Path:
     return jobs_dir() / task_id / "exit_code"
 
 
+def _parse_complexity_range(key: str) -> tuple[int, int] | None:
+    raw = str(key or "").strip()
+    if "-" in raw:
+        parts = raw.split("-", 1)
+        try:
+            lo, hi = int(parts[0].strip()), int(parts[1].strip())
+            return (min(lo, hi), max(lo, hi))
+        except ValueError:
+            return None
+    try:
+        val = int(raw)
+        return (val, val)
+    except ValueError:
+        return None
+
+
+def resolve_model(profile: dict, complexity: int | None = None, explicit_model: str = "") -> str:
+    """Choose the effective model for an agent given explicit override and task complexity."""
+    explicit = str(explicit_model or "").strip()
+    if explicit:
+        return explicit
+    rules = profile.get("modelsByComplexity")
+    if complexity is not None and rules:
+        c = int(complexity)
+        if isinstance(rules, list):
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                m = str(rule.get("model") or "").strip()
+                if not m:
+                    continue
+                try:
+                    c_min = int(rule.get("min", 1) if rule.get("min") is not None else 1)
+                    c_max = int(rule.get("max", 5) if rule.get("max") is not None else 5)
+                except (TypeError, ValueError):
+                    continue
+                if c_min <= c <= c_max:
+                    return m
+        elif isinstance(rules, dict):
+            parsed: list[tuple[int, int, int, str]] = []
+            for k, v in rules.items():
+                m = str(v or "").strip()
+                rng = _parse_complexity_range(str(k))
+                if m and rng is not None:
+                    lo, hi = rng
+                    parsed.append((hi - lo, lo, hi, m))
+            parsed.sort(key=lambda item: (item[0], item[1]))
+            for _span, lo, hi, m in parsed:
+                if lo <= c <= hi:
+                    return m
+    return str(profile.get("defaultModel") or "").strip()
+
+
+def build_command(profile: dict, *, prompt: str, prompt_file: Path, job_dir: Path,
+                  model: str = "") -> list[str]:
+    """Expand an agent's command template with modelArgs and single-pass placeholders."""
+    subs_map = {
+        "prompt": prompt,
+        "prompt_file": str(prompt_file),
+        "job_dir": str(job_dir),
+        "plugin_dir": str(PLUGIN_DIR),
+        "model": model,
+    }
+    placeholder_re = re.compile(r"\{(prompt|prompt_file|job_dir|plugin_dir|model)\}")
+    parts = [str(part) for part in (profile.get("command") or [])]
+    if not parts:
+        return []
+    model_args = [str(part) for part in (profile.get("modelArgs") or [])]
+    if model and model_args:
+        idx = next((i for i, tok in enumerate(parts) if "{prompt}" in tok), len(parts))
+        if parts and idx < len(parts) and parts[idx] == "{prompt}" and idx > 0 and parts[idx - 1].startswith("-"):
+            idx -= 1
+        parts[idx:idx] = model_args
+    return [placeholder_re.sub(lambda m: subs_map[m.group(1)], part) for part in parts]
+
+
 def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, procs: dict) -> None:
     profile = next((p for p in cfg.get("agents", []) if p.get("id") == agent_id), None)
     if not profile:
@@ -997,26 +1073,14 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     prompt = build_prompt(task, job, handlers, agent_id=agent_id)
     prompt_file = job / "prompt.md"
     prompt_file.write_text(prompt)
-    model = str(task.get("model") or profile.get("defaultModel") or "").strip()
-    subs_map = {
-        "prompt": prompt,
-        "prompt_file": str(prompt_file),
-        "job_dir": str(job),
-        "plugin_dir": str(PLUGIN_DIR),
-        "model": model,
-    }
-    placeholder_re = re.compile(r"\{(prompt|prompt_file|job_dir|plugin_dir|model)\}")
-    parts = [str(part) for part in profile.get("command", [])]
-    model_args = [str(part) for part in (profile.get("modelArgs") or [])]
-    if model and model_args:
-        idx = next((i for i, tok in enumerate(parts) if "{prompt}" in tok), len(parts))
-        if parts and idx < len(parts) and parts[idx] == "{prompt}" and idx > 0 and parts[idx - 1].startswith("-"):
-            idx -= 1
-        parts[idx:idx] = model_args
-    cmd = [
-        placeholder_re.sub(lambda m: subs_map[m.group(1)], part)
-        for part in parts
-    ]
+    model = resolve_model(
+        profile,
+        complexity=int(task.get("complexity", 1)),
+        explicit_model=str(task.get("model") or ""),
+    )
+    cmd = build_command(
+        profile, prompt=prompt, prompt_file=prompt_file, job_dir=job, model=model,
+    )
     if not cmd:
         return
     workdir_path = resolved_workdir(task, cfg)
@@ -1027,6 +1091,8 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     env["TASKS_TASK_ID"] = task["id"]
     env["TASKS_JOB_DIR"] = str(job)
     env["TASKS_STATE_DIR"] = str(state_dir())
+    if model:
+        env["TASKS_AGENT_MODEL"] = model
     exit_path = exit_file(task["id"])
     try:
         exit_path.unlink()
@@ -1047,9 +1113,12 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     task["assignee"] = agent_id
     task["attempts"] = int(task.get("attempts", 0)) + 1
     task.pop("failedAt", None)
-    add_history(task, "started", agent=agent_id)
+    started_extra = {"agent": agent_id}
+    if model:
+        started_extra["model"] = model
+    add_history(task, "started", **started_extra)
     rt["running"][task["id"]] = {
-        "agent": agent_id, "pid": proc.pid, "pgid": proc.pid,
+        "agent": agent_id, "model": model, "pid": proc.pid, "pgid": proc.pid,
         "startTime": proc_start_time(proc.pid),
         "workdir": workdir,
         "startedAt": time.time(), "logOffset": log_offset,
@@ -1914,6 +1983,8 @@ def cmd_agents(_args) -> int:
             entry["defaultModel"] = p["defaultModel"]
         if p.get("models"):
             entry["models"] = p["models"]
+        if p.get("modelsByComplexity"):
+            entry["modelsByComplexity"] = p["modelsByComplexity"]
         if p.get("note"):
             entry["note"] = p["note"]
         out.append(entry)
