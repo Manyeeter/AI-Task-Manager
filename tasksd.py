@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -33,7 +35,7 @@ from pathlib import Path
 PLUGIN_DIR = Path(__file__).resolve().parent
 PRIORITY_RANK = {"low": 0, "medium": 1, "high": 2}
 PRIORITY_NAMES = ("low", "medium", "high")
-STATUS_ORDER = {"running": 0, "failed": 1, "queued": 2, "done": 3, "split": 3}
+STATUS_ORDER = {"running": 0, "failed": 1, "queued": 2, "paused": 3, "stopped": 4, "done": 5, "split": 5}
 COMPLETED_STATUSES = ("done", "split")
 SCHEDULE_RANKS = (
     ("failed", "high"),
@@ -101,6 +103,58 @@ def agents_file() -> Path:
     return Path(override) if override else PLUGIN_DIR / "agents.json"
 
 
+def user_agents_file() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+    return base / "omarchy" / "tasks" / "agents.json"
+
+
+def _merge_agent_profile(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for k, v in override.items():
+        if k == "readyCheck" and isinstance(merged.get(k), dict) and isinstance(v, dict):
+            rc = dict(merged[k])
+            rc.update(v)
+            merged[k] = rc
+        else:
+            merged[k] = v
+    return merged
+
+
+def merge_agent_configs(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for k, v in override.items():
+        if k != "agents":
+            merged[k] = v
+    base_agents = base.get("agents") if isinstance(base.get("agents"), list) else []
+    over_agents = override.get("agents") if isinstance(override.get("agents"), list) else []
+    if not over_agents:
+        merged["agents"] = [dict(p) for p in base_agents if isinstance(p, dict)]
+        return merged
+    by_id: dict[str, int] = {}
+    out: list[dict] = []
+    for p in base_agents:
+        if not isinstance(p, dict):
+            continue
+        pid = p.get("id")
+        if pid:
+            by_id[str(pid)] = len(out)
+        out.append(dict(p))
+    for p in over_agents:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "")
+        if pid and pid in by_id:
+            idx = by_id[pid]
+            out[idx] = _merge_agent_profile(out[idx], p)
+        else:
+            if pid:
+                by_id[pid] = len(out)
+            out.append(dict(p))
+    merged["agents"] = out
+    return merged
+
+
 def usage_dir() -> Path:
     override = os.environ.get("TASKS_USAGE_DIR", "").strip()
     if override:
@@ -133,10 +187,57 @@ def read_boot_id() -> str:
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
+        pass
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "kern.boottime"],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            out = res.stdout.strip()
+            if res.returncode == 0 and out:
+                return hashlib.sha256(out.encode()).hexdigest()[:16]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for cmd in (["uptime", "-s"], ["who", "-b"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=2, check=False)
+            out = res.stdout.strip()
+            if res.returncode == 0 and out:
+                return hashlib.sha256(out.encode()).hexdigest()[:16]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def proc_start_time(pid: int) -> str:
+    """Return an OS-specific process start-time token for PID reuse protection."""
+    if not pid or pid <= 0:
         return ""
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        raw = stat_path.read_text()
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 2:].split()
+            # Field 22 in /proc/<pid>/stat is starttime; fields[0] is field 3 (state).
+            if len(fields) > 19:
+                return fields[19]
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
 
 
-def pid_alive(pid: int) -> bool:
+def pid_alive(pid: int, expected_start_time: str = "") -> bool:
     if not pid or pid <= 0:
         return False
     try:
@@ -145,6 +246,10 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    if expected_start_time:
+        actual = proc_start_time(pid)
+        if actual and actual != expected_start_time:
+            return False
     return True
 
 
@@ -198,18 +303,40 @@ def save_runtime(rt: dict) -> None:
     write_json_atomic(runtime_path(), rt)
 
 
-def load_agents() -> dict:
-    defaults = {"limitThreshold": 0.85, "pollSeconds": 1.5, "maxAttempts": 4,
-                "defaultTimeoutSec": 1800, "limitCooldownSec": 900,
-                "retryFailedCooldownSec": 120, "agents": []}
+_AGENTS_CACHE: dict = {"sig": None, "cfg": None}
+
+
+def _file_sig(path: Path) -> tuple:
     try:
-        data = json.loads(agents_file().read_text())
-        if isinstance(data, dict):
-            defaults.update(data)
-    except (OSError, ValueError):
-        pass
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
+def load_agents() -> dict:
+    defaults = {"limitThreshold": 0.85, "pollSeconds": 1.5, "idlePollSeconds": 5.0,
+                "maxAttempts": 4, "defaultTimeoutSec": 1800, "limitCooldownSec": 900,
+                "retryFailedCooldownSec": 120, "requireResultFile": True,
+                "allowConcurrentWorkdir": False, "clearOnReboot": True,
+                "retainCompletedHours": 0, "maxCompleted": 0,
+                "notifications": False, "agents": []}
+    override_env = os.environ.get("TASKS_AGENTS_FILE", "").strip()
+    paths = [Path(override_env)] if override_env else [PLUGIN_DIR / "agents.json", user_agents_file()]
+    sig = tuple(_file_sig(p) for p in paths)
+    if _AGENTS_CACHE["sig"] == sig and _AGENTS_CACHE["cfg"] is not None:
+        return _AGENTS_CACHE["cfg"]
+    for cfg_path in paths:
+        try:
+            data = json.loads(cfg_path.read_text())
+            if isinstance(data, dict):
+                defaults = merge_agent_configs(defaults, data)
+        except (OSError, ValueError):
+            pass
     if not isinstance(defaults.get("agents"), list):
         defaults["agents"] = []
+    _AGENTS_CACHE["sig"] = sig
+    _AGENTS_CACHE["cfg"] = defaults
     return defaults
 
 
@@ -228,55 +355,99 @@ def load_usage() -> dict:
     return usage
 
 
-def pi_configured(usage: dict) -> bool:
-    rec = usage.get("pi") or {}
-    if "ready" in rec:
-        return bool(rec["ready"])
-    local_rec = usage.get("local") or {}
-    if local_rec.get("ready"):
-        return True
-    pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
-    try:
-        auth = json.loads((pi_dir / "auth.json").read_text())
-        if isinstance(auth, dict) and len(auth) > 0:
-            return True
-    except (OSError, ValueError):
-        pass
-    try:
-        models = json.loads((pi_dir / "models.json").read_text())
-        if isinstance(models, dict) and bool(models.get("providers")):
-            return True
-    except (OSError, ValueError):
-        pass
-    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
-        if os.environ.get(var, "").strip():
-            return True
-    return False
+def _expand_config_path(raw: str) -> Path:
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip() or str(Path.home() / ".local" / "state")
+    pi_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip() or str(Path.home() / ".pi" / "agent")
+    expanded = (
+        str(raw)
+        .replace("$XDG_CONFIG_HOME", xdg_cfg)
+        .replace("${XDG_CONFIG_HOME}", xdg_cfg)
+        .replace("$XDG_STATE_HOME", xdg_state)
+        .replace("${XDG_STATE_HOME}", xdg_state)
+        .replace("$PI_CODING_AGENT_DIR", pi_dir)
+        .replace("${PI_CODING_AGENT_DIR}", pi_dir)
+    )
+    return Path(os.path.expanduser(os.path.expandvars(expanded)))
 
 
-def freebuff_configured(usage: dict) -> bool:
-    if shutil.which("tmux") is None:
+def _ready_file_present(path: Path) -> bool:
+    if not path.is_file():
         return False
-    rec = usage.get("freebuff") or {}
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict):
+                return len(data) > 0
+            if isinstance(data, list):
+                return len(data) > 0
+            return bool(data)
+        except (OSError, ValueError):
+            return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def evaluate_ready_check(profile: dict, usage: dict) -> bool:
+    aid = str(profile.get("id") or "")
+    rc = profile.get("readyCheck")
+    rc = rc if isinstance(rc, dict) else {}
+
+    for cmd_name in rc.get("commandsAll") or []:
+        if shutil.which(str(cmd_name)) is None:
+            return False
+
+    primary_uid = str(rc.get("usageId") or aid)
+    rec = usage.get(primary_uid) or {}
     if "ready" in rec:
         return bool(rec["ready"])
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
-    creds = base / "manicode" / "credentials.json"
-    try:
-        data = json.loads(creds.read_text())
-        return isinstance(data, dict) and bool(data)
-    except (OSError, ValueError):
-        return False
+
+    for uid in rc.get("usageIds") or []:
+        alt = usage.get(str(uid)) or {}
+        if alt.get("ready"):
+            return True
+
+    if not rc:
+        return bool(rec.get("ready", True))
+
+    has_signal = False
+    for var in rc.get("envAny") or []:
+        has_signal = True
+        if os.environ.get(str(var), "").strip():
+            return True
+    for raw_path in rc.get("filesAny") or []:
+        has_signal = True
+        if _ready_file_present(_expand_config_path(str(raw_path))):
+            return True
+    probe_cmd = rc.get("cmd")
+    if isinstance(probe_cmd, list) and probe_cmd:
+        has_signal = True
+        try:
+            res = subprocess.run(
+                [str(x) for x in probe_cmd],
+                capture_output=True, timeout=3, check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return not has_signal
 
 
 def max_usage_percent(rec: dict) -> float:
     peak = 0.0
     for lim in rec.get("limits") or []:
         try:
-            peak = max(peak, float(lim.get("percent", 0)))
+            val = float(lim.get("percent", 0))
         except (TypeError, ValueError):
             continue
+        if val > 1.0:
+            val /= 100.0
+        val = max(0.0, min(1.0, val))
+        peak = max(peak, val)
     return peak
 
 
@@ -287,13 +458,10 @@ def agent_status(profile: dict, usage: dict, threshold: float) -> dict:
     enabled = bool(profile.get("enabled", True))
     headless = bool(profile.get("headless", True))
     aid = profile.get("id", "")
-    rec = usage.get(aid) or {}
-    if aid == "pi":
-        ready = pi_configured(usage)
-    elif aid == "freebuff":
-        ready = freebuff_configured(usage)
-    else:
-        ready = bool(rec.get("ready", True))
+    rc = profile.get("readyCheck")
+    uid = str(rc.get("usageId") or aid) if isinstance(rc, dict) else aid
+    rec = usage.get(uid) or usage.get(aid) or {}
+    ready = evaluate_ready_check(profile, usage)
     near = max_usage_percent(rec) >= threshold
     return {
         "installed": installed,
@@ -332,6 +500,15 @@ def find_task(store: dict, task_id: str):
     return None
 
 
+def cleanup_job_dir(task_id: str) -> None:
+    tid = str(task_id or "").strip()
+    if not tid or "/" in tid or "\\" in tid or tid in (".", ".."):
+        return
+    job = jobs_dir() / tid
+    if job.exists():
+        shutil.rmtree(job, ignore_errors=True)
+
+
 def clear_completed_tasks(store: dict) -> list[str]:
     """Remove completed (done/split) tasks from store and return their IDs."""
     removed = [
@@ -344,11 +521,50 @@ def clear_completed_tasks(store: dict) -> list[str]:
             t for t in store.get("tasks", [])
             if t.get("status") not in COMPLETED_STATUSES
         ]
+        for tid in removed:
+            cleanup_job_dir(tid)
     return removed
 
 
-def sync_boot_id(store: dict) -> bool:
-    """Record current boot_id; clear completed tasks if a system restart occurred."""
+def _parse_iso_ts(raw: str) -> float:
+    try:
+        return datetime.fromisoformat(str(raw)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def prune_completed_tasks(store: dict, cfg: dict, now: float | None = None) -> list[str]:
+    """Prune completed tasks based on retainCompletedHours and maxCompleted."""
+    now = time.time() if now is None else now
+    retain_hours = float(cfg.get("retainCompletedHours", 0) or 0)
+    max_completed = int(cfg.get("maxCompleted", 0) or 0)
+    if retain_hours <= 0 and max_completed <= 0:
+        return []
+    completed = [t for t in store.get("tasks", []) if t.get("status") in COMPLETED_STATUSES]
+    if not completed:
+        return []
+    to_remove: set[str] = set()
+    if retain_hours > 0:
+        cutoff = now - retain_hours * 3600.0
+        for t in completed:
+            ts = _parse_iso_ts(t.get("updatedAt") or t.get("createdAt") or "")
+            if ts > 0 and ts < cutoff:
+                to_remove.add(str(t.get("id", "")))
+    remaining = [t for t in completed if str(t.get("id", "")) not in to_remove]
+    if max_completed > 0 and len(remaining) > max_completed:
+        remaining.sort(key=lambda t: _parse_iso_ts(t.get("updatedAt") or t.get("createdAt") or ""))
+        excess = len(remaining) - max_completed
+        for t in remaining[:excess]:
+            to_remove.add(str(t.get("id", "")))
+    if to_remove:
+        store["tasks"] = [t for t in store.get("tasks", []) if str(t.get("id", "")) not in to_remove]
+        for tid in to_remove:
+            cleanup_job_dir(tid)
+    return sorted(to_remove)
+
+
+def sync_boot_id(store: dict, clear_on_reboot: bool = True) -> bool:
+    """Record current boot_id; optionally clear completed tasks on system restart."""
     boot_id = read_boot_id()
     if not boot_id:
         return False
@@ -356,7 +572,7 @@ def sync_boot_id(store: dict) -> bool:
     if prev_boot == boot_id:
         return False
     store["bootId"] = boot_id
-    if prev_boot:
+    if prev_boot and clear_on_reboot:
         clear_completed_tasks(store)
     return True
 
@@ -376,9 +592,12 @@ def ensure_boot_id_recorded() -> bool:
 
 
 def new_task(store: dict, title: str, notes: str = "", priority: str = "medium",
-             workdir: str = "", parent_id: str = "", order: float | None = None) -> dict:
+             workdir: str = "", parent_id: str = "", order: float | None = None,
+             status: str = "queued", pinned_agent: str = "", model: str = "") -> dict:
     if priority not in PRIORITY_RANK:
         priority = "medium"
+    if status not in ("queued", "paused"):
+        status = "queued"
     while True:
         store["seq"] = int(store.get("seq", 0)) + 1
         task_id = f"t{store['seq']}"
@@ -393,17 +612,22 @@ def new_task(store: dict, title: str, notes: str = "", priority: str = "medium",
         "title": title.strip(),
         "notes": notes.strip(),
         "priority": priority,
-        "status": "queued",
+        "status": status,
         "order": order,
         "assignee": "",
         "parentId": parent_id,
         "workdir": workdir.strip(),
         "complexity": complexity_of(title, notes),
         "attempts": 0,
+        "handoffs": 0,
         "createdAt": stamp,
         "updatedAt": stamp,
         "history": [{"at": stamp, "event": "added"}],
     }
+    if pinned_agent.strip():
+        task["pinnedAgent"] = pinned_agent.strip()
+    if model.strip():
+        task["model"] = model.strip()
     store["tasks"].append(task)
     return task
 
@@ -429,7 +653,7 @@ def task_keywords(task: dict) -> str:
 def tag_matches(tag: str, hay: str) -> bool:
     tag = str(tag).lower()
     keys = SYNONYMS.get(tag, [tag])
-    return any(k in hay for k in keys)
+    return any(_has_term(hay, k) for k in keys)
 
 
 def cost_tier_bonus(cost_tier: str, complexity: int) -> float:
@@ -443,7 +667,7 @@ def cost_tier_bonus(cost_tier: str, complexity: int) -> float:
     return COST_TIER_BONUS[bucket].get(tier, 0.0)
 
 
-def score_agent(profile: dict, task: dict, busy: bool, usage: dict | None = None) -> float:
+def score_agent(profile: dict, task: dict, usage: dict | None = None) -> float:
     score = float(profile.get("weight", 1.0))
     c = int(task.get("complexity", 1))
     max_c = int(profile.get("maxComplexity", 5))
@@ -469,8 +693,6 @@ def score_agent(profile: dict, task: dict, busy: bool, usage: dict | None = None
         score -= 2.0 * max_usage_percent(rec)
     if task.get("lastAgent") == profile.get("id"):
         score -= 1.5
-    if busy:
-        score -= 0.25
     return round(score, 3)
 
 
@@ -493,19 +715,88 @@ def task_priority(task: dict) -> str:
     return p if p in PRIORITY_RANK else "medium"
 
 
+def resolved_workdir(task: dict, cfg: dict | None = None) -> Path:
+    default_raw = str((cfg or {}).get("defaultWorkdir") or "").strip()
+    fallback = Path(os.path.expanduser(default_raw)) if default_raw else Path.home()
+    if not fallback.is_dir():
+        fallback = Path.home()
+    raw = str(task.get("workdir") or "").strip()
+    if raw:
+        candidate = Path(os.path.expanduser(raw))
+        if candidate.is_dir():
+            return candidate.resolve()
+        # Even if not yet created, keep its resolved path for collision checks if parent exists.
+        try:
+            return candidate.resolve()
+        except OSError:
+            pass
+    return fallback.resolve()
+
+
+def workdirs_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def explicit_workdir(task: dict | None, cfg: dict | None = None) -> Path | None:
+    """Return the resolved workdir only when the task names one explicitly."""
+    if not task:
+        return None
+    raw = str(task.get("workdir") or "").strip()
+    if not raw:
+        raw = str((cfg or {}).get("defaultWorkdir") or "").strip()
+    if not raw:
+        return None
+    candidate = Path(os.path.expanduser(raw))
+    try:
+        return candidate.resolve()
+    except OSError:
+        return candidate
+
+
+def has_workdir_conflict(task: dict, rt: dict, tasks_by_id: dict, cfg: dict) -> bool:
+    if cfg.get("allowConcurrentWorkdir", False) or task.get("allowConcurrentWorkdir", False):
+        return False
+    # Tasks with no project folder are general machine-level jobs and may run
+    # side by side with other agents. Only explicit project folders collide.
+    cand_wd = explicit_workdir(task, cfg)
+    if cand_wd is None:
+        return False
+    for tid, info in (rt.get("running") or {}).items():
+        if tid == task.get("id"):
+            continue
+        run_wd = explicit_workdir(tasks_by_id.get(tid), cfg)
+        if run_wd is None:
+            raw_run_wd = str(info.get("workdir") or "").strip()
+            if not raw_run_wd:
+                continue
+            run_wd = Path(raw_run_wd).resolve()
+        if workdirs_overlap(cand_wd, run_wd):
+            return True
+    return False
+
+
 def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
-                 allow_busy: bool, allow_below_min: bool = False,
-                 exclude_agents: set[str] | None = None) -> str | None:
+                 allow_below_min: bool = False,
+                 exclude_agents: set[str] | None = None,
+                 tasks_by_id: dict | None = None,
+                 statuses: dict | None = None) -> str | None:
+    tasks_map = tasks_by_id if tasks_by_id is not None else {t["id"]: t for t in store.get("tasks", [])}
+    if has_workdir_conflict(task, rt, tasks_map, cfg):
+        return None
     threshold = float(cfg.get("limitThreshold", 0.85))
     occupied = running_by_agent(rt)
     cooldowns = rt.get("cooldowns") or {}
     now = time.time()
-    tasks = {t["id"]: t for t in store.get("tasks", [])}
+    pinned = str(task.get("pinnedAgent") or "").strip()
     best = None
     for profile in cfg.get("agents", []):
         if not profile.get("enabled", True) or not profile.get("id"):
             continue
         aid = profile["id"]
+        if pinned and aid != pinned:
+            continue
+        if aid in occupied:
+            continue
         if exclude_agents and aid in exclude_agents:
             continue
         try:
@@ -517,26 +808,16 @@ def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
         min_c = int(profile.get("minComplexity", 1))
         if not allow_below_min and profile.get("strictMinComplexity") and c < min_c:
             continue
-        status = agent_status(profile, usage, threshold)
+        status = statuses[aid] if (statuses and aid in statuses) else agent_status(profile, usage, threshold)
         if not (status["installed"] and status["ready"]) or status["nearLimit"]:
             continue
-        busy = aid in occupied
-        if busy:
-            if not allow_busy:
-                continue
-            current = tasks.get(occupied[aid])
-            if not current:
-                continue
-            # Only take over an agent from work of a lower priority.
-            if PRIORITY_RANK.get(current.get("priority", "medium"), 1) >= PRIORITY_RANK.get(task.get("priority", "medium"), 1):
-                continue
-        score = score_agent(profile, task, busy, usage)
+        score = score_agent(profile, task, usage)
         if best is None or score > best[0] or (score == best[0] and aid < best[1]):
             best = (score, aid)
     return best[1] if best else None
 
 
-def build_prompt(task: dict, job: Path, handlers: list) -> str:
+def build_prompt(task: dict, job: Path, handlers: list, agent_id: str = "") -> str:
     notes = task.get("notes", "").strip() or "(none)"
     may_split = not task.get("parentId")
     handoff = ""
@@ -546,6 +827,18 @@ def build_prompt(task: dict, job: Path, handlers: list) -> str:
             f"Read {job / 'progress.md'} first if it exists and continue from there.\n"
         )
     split_example = '{"subtasks": [{"title": "...", "notes": "...", "priority": "low|medium|high"}]}'
+    bus = str(PLUGIN_DIR / "agentbus.py")
+    me = agent_id or "<agent-id>"
+    teamwork = (
+        "Teamwork (optional, use when it makes the task faster or more accurate):\n"
+        f"- Ask another agent a question and read its reply: python3 {bus} ask --agent opencode --model opencode/big-pickle --prompt \"...\"\n"
+        f"- Run several agents or models in parallel: python3 {bus} session start --agent agy --model gemini-4-hydrogen-high --prompt \"...\"\n"
+        f"  Then: python3 {bus} session list | session wait <id> | session output <id> | session kill <id>\n"
+        f"- Send a message to another agent: python3 {bus} send {me} <agent-id> \"text\" (use * to broadcast)\n"
+        f"- Read your messages: python3 {bus} inbox {me}\n"
+        f"- List agents and their models: python3 {bus} agents\n"
+        "  Freebuff picks its own model; agy and opencode accept --model. Parallel sessions may work in the same folder, so give each session its own files or tell it not to edit shared files.\n"
+    )
     return (
         "You are completing one task from an AI task queue on this machine.\n"
         f"Task id: {task['id']}\n"
@@ -567,6 +860,7 @@ def build_prompt(task: dict, job: Path, handlers: list) -> str:
         ) +
         f"3. When the task is done, write a short summary to {job / 'result.md'} and exit 0.\n"
         "4. Do not ask questions. Make reasonable choices and record them in progress.md.\n"
+        + teamwork
     )
 
 
@@ -596,6 +890,11 @@ def terminate_proc(proc, info: dict, grace: float = 1.5) -> None:
                 return
         except Exception:
             pass
+    else:
+        pid = int((info or {}).get("pid") or 0)
+        expected_start = str((info or {}).get("startTime") or "")
+        if not pid_alive(pid, expected_start):
+            return
     signal_group(proc, info, signal.SIGTERM)
     deadline = time.time() + grace
     while time.time() < deadline:
@@ -606,8 +905,9 @@ def terminate_proc(proc, info: dict, grace: float = 1.5) -> None:
             except Exception:
                 return
         else:
-            pgid = int((info or {}).get("pgid") or (info or {}).get("pid") or 0)
-            if not pid_alive(pgid):
+            pid = int((info or {}).get("pid") or 0)
+            expected_start = str((info or {}).get("startTime") or "")
+            if not pid_alive(pid, expected_start):
                 return
         time.sleep(0.05)
     signal_group(proc, info, signal.SIGKILL)
@@ -652,17 +952,35 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
             pass
     handlers = [e.get("agent") for e in task.get("history", [])
                 if str(e.get("event", "")).startswith("handoff") and e.get("agent")]
-    prompt = build_prompt(task, job, handlers)
-    (job / "prompt.md").write_text(prompt)
+    prompt = build_prompt(task, job, handlers, agent_id=agent_id)
+    prompt_file = job / "prompt.md"
+    prompt_file.write_text(prompt)
+    model = str(task.get("model") or profile.get("defaultModel") or "").strip()
+    subs_map = {
+        "prompt": prompt,
+        "prompt_file": str(prompt_file),
+        "job_dir": str(job),
+        "plugin_dir": str(PLUGIN_DIR),
+        "model": model,
+    }
+    placeholder_re = re.compile(r"\{(prompt|prompt_file|job_dir|plugin_dir|model)\}")
+    parts = [str(part) for part in profile.get("command", [])]
+    model_args = [str(part) for part in (profile.get("modelArgs") or [])]
+    if model and model_args:
+        idx = next((i for i, tok in enumerate(parts) if "{prompt}" in tok), len(parts))
+        if parts and idx < len(parts) and parts[idx] == "{prompt}" and idx > 0 and parts[idx - 1].startswith("-"):
+            idx -= 1
+        parts[idx:idx] = model_args
     cmd = [
-        str(part).replace("{prompt}", prompt).replace("{plugin_dir}", str(PLUGIN_DIR))
-        for part in profile.get("command", [])
+        placeholder_re.sub(lambda m: subs_map[m.group(1)], part)
+        for part in parts
     ]
     if not cmd:
         return
-    workdir = task.get("workdir") or str(Path.home())
-    if not Path(workdir).is_dir():
-        workdir = str(Path.home())
+    workdir_path = resolved_workdir(task, cfg)
+    if not workdir_path.is_dir():
+        workdir_path = Path.home().resolve()
+    workdir = str(workdir_path)
     env = dict(os.environ)
     env["TASKS_TASK_ID"] = task["id"]
     env["TASKS_JOB_DIR"] = str(job)
@@ -690,6 +1008,8 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     add_history(task, "started", agent=agent_id)
     rt["running"][task["id"]] = {
         "agent": agent_id, "pid": proc.pid, "pgid": proc.pid,
+        "startTime": proc_start_time(proc.pid),
+        "workdir": workdir,
         "startedAt": time.time(), "logOffset": log_offset,
     }
     procs[task["id"]] = proc
@@ -709,6 +1029,10 @@ def read_split(job: Path):
         return None
     subs = data.get("subtasks") if isinstance(data, dict) else data
     if not isinstance(subs, list):
+        try:
+            path.rename(job / "split.invalid")
+        except OSError:
+            pass
         return None
     clean = []
     for sub in subs[:20]:
@@ -720,7 +1044,13 @@ def read_split(job: Path):
         priority = str(sub.get("priority", "")).lower()
         clean.append({"title": title, "notes": str(sub.get("notes", ""))[:2000],
                       "priority": priority if priority in PRIORITY_RANK else ""})
-    return clean or None
+    if not clean:
+        try:
+            path.rename(job / "split.invalid")
+        except OSError:
+            pass
+        return None
+    return clean
 
 
 def apply_split(store: dict, task: dict, job: Path, subs: list) -> None:
@@ -749,6 +1079,10 @@ def requeue(store: dict, task: dict, agent: str, event: str, rt: dict, procs: di
     task["status"] = "queued"
     task["assignee"] = ""
     task["lastAgent"] = agent
+    if event.startswith("handoff"):
+        # Handoffs are quota/timeout transfers, not execution failures.
+        task["attempts"] = max(0, int(task.get("attempts", 0)) - 1)
+        task["handoffs"] = int(task.get("handoffs", 0)) + 1
     task["order"] = top_order(store, task.get("priority", "medium"), task["id"]) - 1
     add_history(task, event, agent=agent)
 
@@ -756,49 +1090,111 @@ def requeue(store: dict, task: dict, agent: str, event: str, rt: dict, procs: di
 def limit_error_in_log(log_path: Path, offset: int) -> bool:
     try:
         with open(log_path, "rb") as fh:
-            if offset > 0:
-                fh.seek(offset)
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(max(0, offset), size - 65536)
+            fh.seek(start)
             chunk = fh.read(65536).decode("utf-8", errors="replace").lower()
     except OSError:
         return False
     return any(marker in chunk for marker in LIMIT_ERROR_MARKERS)
 
 
-def tick(procs: dict, daemon_pid: int = 0) -> bool:
-    """One scheduler pass. Returns True if tasks.json changed."""
+def send_notification(cfg: dict, title: str, body: str) -> None:
+    if not cfg.get("notifications", False) or os.environ.get("TASKS_NO_NOTIFY", "").strip():
+        return
+    for cmd_name in ("omarchy-notification-send", "notify-send"):
+        bin_path = shutil.which(cmd_name)
+        if bin_path:
+            try:
+                subprocess.Popen(
+                    [bin_path, title, body],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            except OSError:
+                pass
+            return
+
+
+def rotate_daemon_log(max_bytes: int = 2 * 1024 * 1024) -> None:
+    log_path = state_dir() / "daemon.log"
+    try:
+        if log_path.is_file() and log_path.stat().st_size > max_bytes:
+            os.replace(log_path, state_dir() / "daemon.log.1")
+    except OSError:
+        pass
+
+
+def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
+    """One scheduler pass. Returns (tasks_changed, has_active_work)."""
     cfg = load_agents()
     threshold = float(cfg.get("limitThreshold", 0.85))
     max_attempts = int(cfg.get("maxAttempts", 4))
     default_timeout = float(cfg.get("defaultTimeoutSec", 1800))
     limit_cooldown = float(cfg.get("limitCooldownSec", 900))
     retry_failed_cooldown = float(cfg.get("retryFailedCooldownSec", 120))
+    clear_on_reboot = bool(cfg.get("clearOnReboot", True))
     profiles = {p["id"]: p for p in cfg.get("agents", []) if p.get("id")}
-    usage = load_usage()
     changed = False
+    has_active = False
     with locked():
         store = load_store()
+        rt_existed = runtime_path().exists()
         rt = load_runtime()
-        if daemon_pid:
+        rt_before = json.dumps(rt, sort_keys=True)
+        if daemon_pid and rt.get("pid") != daemon_pid:
             rt["pid"] = daemon_pid
         now = time.time()
-        rt["lastTick"] = now
         rt["cooldowns"] = {
             aid: float(until)
             for aid, until in (rt.get("cooldowns") or {}).items()
             if isinstance(until, (int, float)) and float(until) > now
         }
-        if sync_boot_id(store):
+        current_boot = read_boot_id()
+        prev_rt_boot = str(rt.get("bootId") or "")
+        if current_boot and prev_rt_boot and prev_rt_boot != current_boot:
+            # Never signal PIDs from a prior boot; OS PIDs may have been reused.
+            rt["running"] = {}
+            procs.clear()
+            for task in store.get("tasks", []):
+                if task.get("status") == "running":
+                    task["status"] = "queued"
+                    task["assignee"] = ""
+                    add_history(task, "requeued", reason="reboot")
+                    changed = True
+        if current_boot and rt.get("bootId") != current_boot:
+            rt["bootId"] = current_boot
+        if sync_boot_id(store, clear_on_reboot=clear_on_reboot):
             changed = True
-        tasks_by_id = {t["id"]: t for t in store.get("tasks", [])}
+        if prune_completed_tasks(store, cfg, now):
+            changed = True
+
+        tasks_list = store.get("tasks", [])
+        tasks_by_id = {t["id"]: t for t in tasks_list}
 
         # Tasks marked running with no tracked process (for example after a
         # daemon restart) are put back in the queue.
-        for task in store.get("tasks", []):
+        for task in tasks_list:
             if task.get("status") == "running" and task["id"] not in rt["running"]:
                 task["status"] = "queued"
                 task["assignee"] = ""
                 add_history(task, "requeued")
                 changed = True
+
+        has_waiting = any(t.get("status") in ("queued", "failed") for t in tasks_list)
+        if not rt["running"] and not has_waiting:
+            if changed:
+                save_store(store)
+            if not rt_existed or json.dumps(rt, sort_keys=True) != rt_before:
+                save_runtime(rt)
+            return changed, False
+
+        usage = load_usage()
+        statuses = {
+            aid: agent_status(profile, usage, threshold)
+            for aid, profile in profiles.items()
+        }
 
         # 1. Watch running tasks.
         for tid, info in list(rt["running"].items()):
@@ -816,7 +1212,7 @@ def tick(procs: dict, daemon_pid: int = 0) -> bool:
                 rc = proc.poll()
                 alive = rc is None
             else:
-                alive = pid_alive(int(info.get("pid", 0)))
+                alive = pid_alive(int(info.get("pid", 0)), str(info.get("startTime") or ""))
                 if not alive:
                     try:
                         rc = int(exit_file(tid).read_text().strip())
@@ -834,12 +1230,13 @@ def tick(procs: dict, daemon_pid: int = 0) -> bool:
                 terminate_proc(procs.pop(tid, None), info)
                 rt["running"].pop(tid, None)
                 apply_split(store, task, job, subs)
+                send_notification(cfg, "Task Split", f"{task['title']} -> {len(subs)} subtasks")
                 changed = True
                 continue
 
             if alive:
                 # Near its usage limit, or over time: hand the work to another agent.
-                status = agent_status(profile, usage, threshold) if profile else {"nearLimit": False}
+                status = statuses.get(agent_id) or {"nearLimit": False}
                 elapsed = time.time() - float(info.get("startedAt", time.time()))
                 timeout = float(profile.get("timeoutSec", default_timeout)) if profile else default_timeout
                 if status.get("nearLimit"):
@@ -854,22 +1251,33 @@ def tick(procs: dict, daemon_pid: int = 0) -> bool:
             info_done = rt["running"].pop(tid, None) or {}
             procs.pop(tid, None)
             task["assignee"] = ""
-            if rc == 0:
+            require_result = bool(profile.get("requireResultFile", cfg.get("requireResultFile", True)))
+            result_ok = True
+            if rc == 0 and require_result:
+                res_path = job / "result.md"
+                try:
+                    result_ok = res_path.is_file() and bool(res_path.read_text(errors="replace").strip())
+                except OSError:
+                    result_ok = False
+            if rc == 0 and result_ok:
                 task["status"] = "done"
                 task.pop("failedAt", None)
                 add_history(task, "done", agent=agent_id)
+                send_notification(cfg, "Task Done", f"{task['title']} ({agent_id})")
             else:
-                if limit_error_in_log(job / "log.txt", int(info_done.get("logOffset", 0))):
+                if rc != 0 and limit_error_in_log(job / "log.txt", int(info_done.get("logOffset", 0))):
                     rt["cooldowns"][agent_id] = time.time() + limit_cooldown
+                event_name = "failed-empty-result" if rc == 0 else ("retry" if int(task.get("attempts", 0)) < max_attempts else "failed")
                 if int(task.get("attempts", 0)) < max_attempts:
                     task["status"] = "queued"
                     task["lastAgent"] = agent_id
-                    add_history(task, "retry", agent=agent_id, exitCode=rc)
+                    add_history(task, event_name, agent=agent_id, exitCode=rc)
                 else:
                     task["status"] = "failed"
                     task["lastAgent"] = agent_id
                     task["failedAt"] = time.time()
-                    add_history(task, "failed", agent=agent_id, exitCode=rc)
+                    add_history(task, event_name, agent=agent_id, exitCode=rc)
+                    send_notification(cfg, "Task Failed", f"{task['title']} ({agent_id})")
             changed = True
 
         # 2. Start waiting tasks on free agents only (no preemption), in strict
@@ -877,40 +1285,72 @@ def tick(procs: dict, daemon_pid: int = 0) -> bool:
         # Within each rank, prefer complexity-matched agents first before
         # falling back to idle agents below strictMinComplexity. Never start a
         # lower-ranked task if a higher-ranked waiting task is still present.
-        for target_status, prio in SCHEDULE_RANKS:
-            for allow_below_min in (False, True):
-                for task in ordered_tasks(store):
-                    if task.get("status") != target_status or task_priority(task) != prio:
-                        continue
-                    exclude = None
-                    if target_status == "failed" and task.get("lastAgent"):
-                        failed_at = float(task.get("failedAt", 0) or 0)
-                        if (time.time() - failed_at) < retry_failed_cooldown:
-                            exclude = {str(task["lastAgent"])}
-                    agent_id = choose_agent(
-                        store, task, cfg, usage, rt,
-                        allow_busy=False, allow_below_min=allow_below_min,
-                        exclude_agents=exclude,
-                    )
-                    if not agent_id:
-                        continue
-                    if target_status == "failed":
-                        task["attempts"] = 0
-                        task["status"] = "queued"
-                        task["assignee"] = ""
-                        add_history(task, "retry-idle")
-                    start_task(store, task, agent_id, cfg, rt, procs)
-                    changed = True
-            if any(
-                t.get("status") == target_status and task_priority(t) == prio
-                for t in store.get("tasks", [])
-            ):
-                break
+        if not rt.get("paused"):
+            sorted_tasks = ordered_tasks(store)
+            for target_status, prio in SCHEDULE_RANKS:
+                for allow_below_min in (False, True):
+                    for task in sorted_tasks:
+                        if task.get("status") != target_status or task_priority(task) != prio:
+                            continue
+                        exclude = None
+                        if target_status == "failed" and task.get("lastAgent"):
+                            failed_at = float(task.get("failedAt", 0) or 0)
+                            if (now - failed_at) < retry_failed_cooldown:
+                                exclude = {str(task["lastAgent"])}
+                        agent_id = choose_agent(
+                            store, task, cfg, usage, rt,
+                            allow_below_min=allow_below_min,
+                            exclude_agents=exclude,
+                            tasks_by_id=tasks_by_id,
+                            statuses=statuses,
+                        )
+                        if not agent_id:
+                            continue
+                        if target_status == "failed":
+                            task["attempts"] = 0
+                            task["status"] = "queued"
+                            task["assignee"] = ""
+                            add_history(task, "retry-idle")
+                        start_task(store, task, agent_id, cfg, rt, procs)
+                        changed = True
+                if any(
+                    t.get("status") == target_status and task_priority(t) == prio
+                    for t in store.get("tasks", [])
+                ):
+                    break
 
+        has_active = bool(rt["running"]) or (
+            not rt.get("paused") and any(t.get("status") in ("queued", "failed") for t in store.get("tasks", []))
+        )
+        if has_active and (now - float(rt.get("lastTick", 0) or 0)) >= 30.0:
+            rt["lastTick"] = now
         if changed:
             save_store(store)
-        save_runtime(rt)
+        if not rt_existed or json.dumps(rt, sort_keys=True) != rt_before:
+            save_runtime(rt)
+    return changed, has_active
+
+
+def tick(procs: dict, daemon_pid: int = 0) -> bool:
+    """One scheduler pass. Returns True if tasks.json changed."""
+    changed, _ = _tick_impl(procs, daemon_pid)
     return changed
+
+
+def wake_daemon() -> bool:
+    if not daemon_lock_held():
+        return False
+    try:
+        pid = int((state_dir() / "daemon.pid").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGUSR1)
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def daemon_loop() -> int:
@@ -922,42 +1362,87 @@ def daemon_loop() -> int:
         return 0  # already running
     (state_dir() / "daemon.pid").write_text(str(os.getpid()))
     stop = {"flag": False}
-    procs = {}
+    procs: dict = {}
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
 
-    def on_stop(signum, frame):
+    def _notify_pipe() -> None:
+        try:
+            os.write(wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def on_stop(_signum, _frame):
         stop["flag"] = True
+        _notify_pipe()
+
+    def on_wake(_signum, _frame):
+        _notify_pipe()
 
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)
-    while not stop["flag"]:
-        try:
-            tick(procs, os.getpid())
-        except Exception as exc:  # keep the queue alive on bad input
+    signal.signal(signal.SIGUSR1, on_wake)
+    try:
+        while not stop["flag"]:
+            rotate_daemon_log()
+            has_active = False
             try:
-                with open(state_dir() / "daemon.log", "a") as log:
-                    log.write(f"{now_iso()} tick error: {exc!r}\n")
+                _, has_active = _tick_impl(procs, os.getpid())
+            except Exception as exc:  # keep the queue alive on bad input
+                try:
+                    with open(state_dir() / "daemon.log", "a") as log:
+                        log.write(f"{now_iso()} tick error: {exc!r}\n")
+                except OSError:
+                    pass
+            cfg = load_agents()
+            if has_active:
+                poll = float(cfg.get("pollSeconds", 1.5))
+            else:
+                poll = float(cfg.get("idlePollSeconds", max(5.0, float(cfg.get("pollSeconds", 1.5)))))
+            poll = max(0.2, poll)
+            try:
+                ready_r, _, _ = select.select([wake_r], [], [], poll)
+                if ready_r:
+                    try:
+                        os.read(wake_r, 1024)
+                    except OSError:
+                        pass
+            except (InterruptedError, ValueError, OSError):
+                pass
+    finally:
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
             except OSError:
                 pass
-        poll = float(load_agents().get("pollSeconds", 1.5))
-        end = time.time() + poll
-        while time.time() < end and not stop["flag"]:
-            time.sleep(0.1)
-    try:
-        (state_dir() / "daemon.pid").unlink()
-    except OSError:
-        pass
+        try:
+            (state_dir() / "daemon.pid").unlink()
+        except OSError:
+            pass
     return 0
+
+
+def daemon_lock_held() -> bool:
+    lock_path = state_dir() / "daemon.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        with open(lock_path, "a+") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
 
 
 def ensure_daemon() -> bool:
     ensure_boot_id_recorded()
-    pid_file = state_dir() / "daemon.pid"
-    try:
-        pid = int(pid_file.read_text().strip())
-        if pid_alive(pid):
-            return False
-    except (OSError, ValueError):
-        pass
+    if daemon_lock_held():
+        return False
     state_dir().mkdir(parents=True, exist_ok=True)
     log = open(state_dir() / "daemon.log", "ab")
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "daemon"],
@@ -981,16 +1466,25 @@ def stop_daemon() -> bool:
 def cmd_list(_args) -> int:
     store = load_store()
     rt = load_runtime()
-    print(json.dumps({"tasks": ordered_tasks(store), "running": rt.get("running", {})}, indent=2))
+    print(json.dumps({
+        "tasks": ordered_tasks(store),
+        "running": rt.get("running", {}),
+        "paused": bool(rt.get("paused", False)),
+    }, indent=2))
     return 0
 
 
 def cmd_add(args) -> int:
     with locked():
         store = load_store()
-        task = new_task(store, args.title, args.notes or "", args.priority or "medium",
-                        args.workdir or "")
+        status = "paused" if getattr(args, "paused", False) else "queued"
+        task = new_task(
+            store, args.title, args.notes or "", args.priority or "medium",
+            args.workdir or "", status=status, pinned_agent=getattr(args, "agent", "") or "",
+            model=getattr(args, "model", "") or "",
+        )
         save_store(store)
+    wake_daemon()
     print(json.dumps(task))
     return 0
 
@@ -1013,6 +1507,18 @@ def cmd_edit(args) -> int:
             task["workdir"] = args.workdir.strip()
         if getattr(args, "priority", None) is not None:
             task["priority"] = args.priority
+        if getattr(args, "agent", None) is not None:
+            pinned = args.agent.strip()
+            if pinned:
+                task["pinnedAgent"] = pinned
+            else:
+                task.pop("pinnedAgent", None)
+        if getattr(args, "model", None) is not None:
+            model = args.model.strip()
+            if model:
+                task["model"] = model
+            else:
+                task.pop("model", None)
         if getattr(args, "status", None) is not None:
             task["status"] = args.status
             task["assignee"] = ""
@@ -1027,6 +1533,7 @@ def cmd_edit(args) -> int:
         task["complexity"] = complexity_of(task.get("title", ""), task.get("notes", ""))
         add_history(task, "edited")
         save_store(store)
+    wake_daemon()
     print(json.dumps(task))
     return 0
 
@@ -1045,6 +1552,8 @@ def cmd_delete(args) -> int:
             save_runtime(rt)
         store["tasks"] = [t for t in store["tasks"] if t.get("id") != task["id"]]
         save_store(store)
+        cleanup_job_dir(task["id"])
+    wake_daemon()
     print(json.dumps({"deleted": task["id"]}))
     return 0
 
@@ -1055,7 +1564,260 @@ def cmd_clear_completed(_args) -> int:
         removed = clear_completed_tasks(store)
         if removed:
             save_store(store)
+    wake_daemon()
     print(json.dumps({"cleared": removed, "count": len(removed)}))
+    return 0
+
+
+def _read_optional_tail(path: Path, max_bytes: int = 8192) -> str:
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read(max_bytes).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def cmd_show(args) -> int:
+    store = load_store()
+    task = find_task(store, args.id)
+    if not task:
+        print(f"Task not found: {args.id}", file=sys.stderr)
+        return 1
+    job = jobs_dir() / task["id"]
+    exit_txt = _read_optional_tail(job / "exit_code", 64)
+    progress = _read_optional_tail(job / "progress.md", 16384)
+    result = _read_optional_tail(job / "result.md", 16384)
+    log_tail = "\n".join(_read_optional_tail(job / "log.txt", 16384).splitlines()[-40:])
+    errors = [
+        h for h in task.get("history", [])
+        if str(h.get("event", "")).startswith("failed") or h.get("event") == "retry"
+    ]
+    payload = {
+        "task": task,
+        "jobDir": str(job),
+        "exitCode": exit_txt,
+        "progress": progress,
+        "result": result,
+        "logTail": log_tail,
+        "errors": errors,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_logs(args) -> int:
+    store = load_store()
+    task = find_task(store, args.id)
+    if not task:
+        print(f"Task not found: {args.id}", file=sys.stderr)
+        return 1
+    log_path = jobs_dir() / task["id"] / "log.txt"
+    if not log_path.is_file():
+        return 0
+    lines = _read_optional_tail(log_path, 131072).splitlines()
+    n = max(1, int(getattr(args, "lines", 80) or 80))
+    for line in lines[-n:]:
+        print(line)
+    return 0
+
+
+def cmd_retry(args) -> int:
+    with locked():
+        store = load_store()
+        task = find_task(store, args.id)
+        if not task:
+            print(f"Task not found: {args.id}", file=sys.stderr)
+            return 1
+        rt = load_runtime()
+        info = rt.get("running", {}).pop(task["id"], None)
+        if info:
+            terminate_proc(None, info)
+            save_runtime(rt)
+        task["attempts"] = 0
+        task["status"] = "queued"
+        task["assignee"] = ""
+        task.pop("failedAt", None)
+        add_history(task, "retry-manual")
+        save_store(store)
+    wake_daemon()
+    print(json.dumps(task))
+    return 0
+
+
+def cmd_pause(args) -> int:
+    tid = getattr(args, "id", None)
+    if tid:
+        with locked():
+            store = load_store()
+            task = find_task(store, tid)
+            if not task:
+                print(f"Task not found: {tid}", file=sys.stderr)
+                return 1
+            rt = load_runtime()
+            info = rt.get("running", {}).pop(task["id"], None)
+            if info:
+                terminate_proc(None, info)
+                save_runtime(rt)
+            task["status"] = "paused"
+            task["assignee"] = ""
+            add_history(task, "paused")
+            save_store(store)
+        wake_daemon()
+        print(json.dumps(task))
+        return 0
+    with locked():
+        rt = load_runtime()
+        rt["paused"] = True
+        save_runtime(rt)
+    wake_daemon()
+    print(json.dumps({"paused": True}))
+    return 0
+
+
+def cmd_resume(args) -> int:
+    tid = getattr(args, "id", None)
+    if tid:
+        with locked():
+            store = load_store()
+            task = find_task(store, tid)
+            if not task:
+                print(f"Task not found: {tid}", file=sys.stderr)
+                return 1
+            task["status"] = "queued"
+            task["assignee"] = ""
+            add_history(task, "resumed")
+            save_store(store)
+        wake_daemon()
+        print(json.dumps(task))
+        return 0
+    with locked():
+        rt = load_runtime()
+        rt["paused"] = False
+        save_runtime(rt)
+    wake_daemon()
+    print(json.dumps({"paused": False}))
+    return 0
+
+
+def cmd_stop(args) -> int:
+    tid = getattr(args, "id", None)
+    if not tid:
+        stop_daemon()
+        return 0
+    with locked():
+        store = load_store()
+        task = find_task(store, tid)
+        if not task:
+            print(f"Task not found: {tid}", file=sys.stderr)
+            return 1
+        rt = load_runtime()
+        info = rt.get("running", {}).pop(task["id"], None)
+        if info:
+            terminate_proc(None, info)
+            save_runtime(rt)
+        # Stopping discards all progress; pausing keeps the job folder.
+        cleanup_job_dir(task["id"])
+        task["status"] = "stopped"
+        task["assignee"] = ""
+        task["attempts"] = 0
+        task["handoffs"] = 0
+        task.pop("failedAt", None)
+        task.pop("lastAgent", None)
+        add_history(task, "stopped")
+        save_store(store)
+    wake_daemon()
+    print(json.dumps(task))
+    return 0
+
+
+def cmd_start(args) -> int:
+    with locked():
+        store = load_store()
+        task = find_task(store, args.id)
+        if not task:
+            print(f"Task not found: {args.id}", file=sys.stderr)
+            return 1
+        task["status"] = "queued"
+        task["assignee"] = ""
+        task["attempts"] = 0
+        task["handoffs"] = 0
+        task.pop("failedAt", None)
+        add_history(task, "started-manual")
+        save_store(store)
+    wake_daemon()
+    print(json.dumps(task))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    cfg = load_agents()
+    usage = load_usage()
+    rt = load_runtime()
+    threshold = float(cfg.get("limitThreshold", 0.85))
+    boot_id = read_boot_id()
+    boot_method = "env" if os.environ.get("TASKS_BOOT_ID") is not None else (
+        "/proc/sys/kernel/random/boot_id" if Path("/proc/sys/kernel/random/boot_id").exists() else "fallback"
+    )
+    agents_report = []
+    for p in cfg.get("agents", []):
+        if not p.get("id"):
+            continue
+        cmd = p.get("command") or []
+        binary = str(p.get("binary") or (cmd[0] if cmd else "")).strip()
+        resolved_bin = shutil.which(binary) if binary else None
+        st = agent_status(p, usage, threshold)
+        aid = p["id"]
+        rc = p.get("readyCheck")
+        uid = str(rc.get("usageId") or aid) if isinstance(rc, dict) else aid
+        agents_report.append({
+            "id": aid,
+            "name": p.get("name", aid),
+            "binary": binary,
+            "binaryPath": resolved_bin or "",
+            "usagePresent": (uid in usage) or (aid in usage),
+            **st,
+        })
+    report = {
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "bootId": boot_id,
+        "bootMethod": boot_method,
+        "tmux": shutil.which("tmux") or "",
+        "daemonRunning": daemon_lock_held(),
+        "queuePaused": bool(rt.get("paused", False)),
+        "paths": {
+            "pluginDir": str(PLUGIN_DIR),
+            "stateDir": str(state_dir()),
+            "userAgentsFile": str(user_agents_file()),
+            "userAgentsExists": user_agents_file().is_file(),
+            "usageDir": str(usage_dir()),
+            "usageDirExists": usage_dir().is_dir(),
+        },
+        "agents": agents_report,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Platform: {report['platform']} | Python {report['python']}")
+        print(f"Boot ID: {boot_id or '(unavailable)'} ({boot_method})")
+        print(f"Daemon: {'running' if report['daemonRunning'] else 'stopped'} | Queue: {'paused' if report['queuePaused'] else 'active'}")
+        print(f"tmux: {report['tmux'] or 'not found'}")
+        print(f"State dir: {report['paths']['stateDir']}")
+        print(f"User config: {report['paths']['userAgentsFile']} ({'present' if report['paths']['userAgentsExists'] else 'not created'})")
+        print(f"Usage dir: {report['paths']['usageDir']} ({'present' if report['paths']['usageDirExists'] else 'not present'})")
+        print("Agents:")
+        for a in agents_report:
+            flags = [
+                "enabled" if a["enabled"] else "disabled",
+                "installed" if a["installed"] else "missing",
+                "ready" if a["ready"] else "not-ready",
+            ]
+            if a["nearLimit"]:
+                flags.append("near-limit")
+            print(f"  - {a['id']} ({a['name']}): {', '.join(flags)} | bin={a['binaryPath'] or a['binary']}")
     return 0
 
 
@@ -1081,6 +1843,10 @@ def cmd_agents(_args) -> int:
             "onCooldown": float((rt.get("cooldowns") or {}).get(p["id"], 0) or 0) > time.time(),
             **agent_status(p, usage, threshold),
         }
+        if p.get("defaultModel"):
+            entry["defaultModel"] = p["defaultModel"]
+        if p.get("models"):
+            entry["models"] = p["models"]
         if p.get("note"):
             entry["note"] = p["note"]
         out.append(entry)
@@ -1107,6 +1873,9 @@ def main() -> int:
     p_add.add_argument("--notes", default="")
     p_add.add_argument("--priority", choices=PRIORITY_NAMES, default="medium")
     p_add.add_argument("--workdir", default="")
+    p_add.add_argument("--paused", action="store_true")
+    p_add.add_argument("--agent", default="")
+    p_add.add_argument("--model", default="", help="Model override for the chosen agent")
     p_add.set_defaults(func=cmd_add)
 
     p_edit = sub.add_parser("edit")
@@ -1115,7 +1884,9 @@ def main() -> int:
     p_edit.add_argument("--notes")
     p_edit.add_argument("--priority", choices=PRIORITY_NAMES)
     p_edit.add_argument("--workdir")
-    p_edit.add_argument("--status", choices=("queued", "done", "failed", "split"))
+    p_edit.add_argument("--status", choices=("queued", "paused", "stopped", "done", "failed", "split"))
+    p_edit.add_argument("--agent")
+    p_edit.add_argument("--model")
     p_edit.set_defaults(func=cmd_edit)
 
     p_del = sub.add_parser("delete")
@@ -1127,16 +1898,46 @@ def main() -> int:
     p_prio = sub.add_parser("priority")
     p_prio.add_argument("id")
     p_prio.add_argument("priority", choices=PRIORITY_NAMES)
-    p_prio.set_defaults(func=cmd_edit, title=None, notes=None, workdir=None, status=None)
+    p_prio.set_defaults(func=cmd_edit, title=None, notes=None, workdir=None, status=None, agent=None, model=None)
+
+    p_show = sub.add_parser("show")
+    p_show.add_argument("id")
+    p_show.set_defaults(func=cmd_show)
+
+    p_logs = sub.add_parser("logs")
+    p_logs.add_argument("id")
+    p_logs.add_argument("--lines", type=int, default=80)
+    p_logs.set_defaults(func=cmd_logs)
+
+    p_retry = sub.add_parser("retry")
+    p_retry.add_argument("id")
+    p_retry.set_defaults(func=cmd_retry)
+
+    p_pause = sub.add_parser("pause")
+    p_pause.add_argument("id", nargs="?")
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_resume = sub.add_parser("resume")
+    p_resume.add_argument("id", nargs="?")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_start = sub.add_parser("start")
+    p_start.add_argument("id")
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop_task = sub.add_parser("stop")
+    p_stop_task.add_argument("id", nargs="?")
+    p_stop_task.set_defaults(func=cmd_stop)
+
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_once = sub.add_parser("daemon")
     p_once.set_defaults(func=lambda _a: daemon_loop())
 
     p_ensure = sub.add_parser("ensure-daemon")
     p_ensure.set_defaults(func=lambda _a: ensure_daemon() and 0 or 0)
-
-    p_stop = sub.add_parser("stop")
-    p_stop.set_defaults(func=lambda _a: 0 if stop_daemon() else 0)
 
     args = parser.parse_args()
     return int(args.func(args) or 0)

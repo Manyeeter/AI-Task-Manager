@@ -8,70 +8,184 @@
       "id": "freebuff",
       "name": "Freebuff",
       "binary": "freebuff",
-      "command": ["python3", "{plugin_dir}/freebuff_run.py", "--prompt", "{prompt}"],
+      "command": [
+        "python3",
+        "{plugin_dir}/adapters/freebuff_run.py",
+        "--prompt",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "free",
-      "strengths": ["frontend", "backend", "scripting", "testing", "docs", "research"],
-      "weaknesses": ["large", "architecture"],
+      "strengths": [
+        "frontend",
+        "backend",
+        "scripting",
+        "testing",
+        "docs",
+        "research"
+      ],
+      "weaknesses": [
+        "large",
+        "architecture"
+      ],
       "minComplexity": 1,
       "maxComplexity": 3,
       "weight": 1.6,
       "timeoutSec": 1200,
-      "note": "Runs /usr/bin/freebuff inside an isolated tmux session via freebuff_run.py."
+      "readyCheck": {
+        "commandsAll": [
+          "tmux"
+        ],
+        "filesAny": [
+          "$XDG_CONFIG_HOME/manicode/credentials.json"
+        ],
+        "usageId": "freebuff"
+      },
+      "note": "Runs Freebuff inside an isolated tmux session. Freebuff picks its own model (autoswitch); model selection is not supported by its CLI.",
+      "models": []
     },
     {
       "id": "openclaw",
       "name": "OpenClaw",
-      "command": ["openclaw", "agent", "--message", "{prompt}"],
+      "command": [
+        "openclaw",
+        "agent",
+        "--message",
+        "{prompt}"
+      ],
       "enabled": false,
       "headless": true,
       "costTier": "free",
-      "strengths": ["scripting", "research", "docs", "backend", "testing"],
-      "weaknesses": ["large", "architecture"],
+      "strengths": [
+        "scripting",
+        "research",
+        "docs",
+        "backend",
+        "testing"
+      ],
+      "weaknesses": [
+        "large",
+        "architecture"
+      ],
       "minComplexity": 1,
       "maxComplexity": 3,
       "weight": 1.5,
       "timeoutSec": 1200,
-      "note": "OpenClaw is not installed on this machine; install/onboard OpenClaw and verify its headless command before enabling."
+      "note": "Disabled by default; install and onboard OpenClaw before enabling."
     },
     {
       "id": "opencode",
       "name": "OpenCode",
-      "command": ["opencode", "run", "--auto", "{prompt}"],
+      "command": [
+        "opencode",
+        "run",
+        "--auto",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "free",
-      "strengths": ["backend", "frontend", "testing", "scripting", "refactor", "docs", "research"],
-      "weaknesses": ["architecture"],
+      "strengths": [
+        "backend",
+        "frontend",
+        "testing",
+        "scripting",
+        "refactor",
+        "docs",
+        "research"
+      ],
+      "weaknesses": [
+        "architecture"
+      ],
       "minComplexity": 1,
       "maxComplexity": 3,
       "weight": 1.5,
       "timeoutSec": 1800,
-      "note": "Runs free OpenCode models (e.g. big-pickle) by default."
+      "note": "Runs free OpenCode models (big-pickle by default). Pass --model or use agentbus.py session --model.",
+      "defaultModel": "opencode/big-pickle",
+      "modelArgs": [
+        "--model",
+        "{model}"
+      ],
+      "models": [
+        "opencode/big-pickle",
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/flint-v1.1-free",
+        "opencode/hy4-flash-free",
+        "opencode/iceman-free",
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/muse-ember-1.1-free",
+        "opencode/nemotron-3.5-lightning-free",
+        "opencode/nemotron-3.5-super-vl-free",
+        "opencode/subq-savant-1.4-free",
+        "opencode/tidepool-alpha-free"
+      ]
     },
     {
       "id": "pi",
       "name": "Pi",
-      "command": ["pi", "-p", "{prompt}"],
+      "command": [
+        "pi",
+        "-p",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "free",
-      "strengths": ["scripting", "testing", "docs"],
-      "weaknesses": ["large", "architecture"],
+      "strengths": [
+        "scripting",
+        "testing",
+        "docs"
+      ],
+      "weaknesses": [
+        "large",
+        "architecture"
+      ],
       "minComplexity": 1,
       "maxComplexity": 3,
       "weight": 1.2,
-      "timeoutSec": 1200
+      "timeoutSec": 1200,
+      "readyCheck": {
+        "envAny": [
+          "ANTHROPIC_API_KEY",
+          "OPENAI_API_KEY",
+          "GEMINI_API_KEY",
+          "GROQ_API_KEY",
+          "OPENROUTER_API_KEY"
+        ],
+        "filesAny": [
+          "$PI_CODING_AGENT_DIR/auth.json",
+          "$PI_CODING_AGENT_DIR/models.json"
+        ],
+        "usageId": "pi",
+        "usageIds": [
+          "pi",
+          "local"
+        ]
+      }
     },
     {
       "id": "copilot",
       "name": "GitHub Copilot",
-      "command": ["copilot", "--allow-all", "--silent", "-p", "{prompt}"],
+      "command": [
+        "copilot",
+        "--allow-all",
+        "--silent",
+        "-p",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "cheap",
-      "strengths": ["backend", "frontend", "testing", "scripting", "refactor", "docs"],
+      "strengths": [
+        "backend",
+        "frontend",
+        "testing",
+        "scripting",
+        "refactor",
+        "docs"
+      ],
       "weaknesses": [],
       "minComplexity": 1,
       "maxComplexity": 4,
@@ -81,12 +195,24 @@
     {
       "id": "codex",
       "name": "Codex",
-      "command": ["codex", "exec", "--full-auto", "{prompt}"],
+      "command": [
+        "codex",
+        "exec",
+        "--full-auto",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "standard",
-      "strengths": ["backend", "testing", "refactor", "scripting"],
-      "weaknesses": ["frontend"],
+      "strengths": [
+        "backend",
+        "testing",
+        "refactor",
+        "scripting"
+      ],
+      "weaknesses": [
+        "frontend"
+      ],
       "minComplexity": 3,
       "maxComplexity": 5,
       "strictMinComplexity": true,
@@ -96,12 +222,25 @@
     {
       "id": "claude",
       "name": "Claude Code",
-      "command": ["claude", "-p", "--dangerously-skip-permissions", "{prompt}"],
+      "command": [
+        "claude",
+        "-p",
+        "--dangerously-skip-permissions",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "premium",
-      "strengths": ["architecture", "refactor", "reasoning", "docs", "large"],
-      "weaknesses": ["slow"],
+      "strengths": [
+        "architecture",
+        "refactor",
+        "reasoning",
+        "docs",
+        "large"
+      ],
+      "weaknesses": [
+        "slow"
+      ],
       "minComplexity": 4,
       "maxComplexity": 5,
       "strictMinComplexity": true,
@@ -111,17 +250,45 @@
     {
       "id": "agy",
       "name": "Gemini (agy)",
-      "command": ["agy", "--print", "--dangerously-skip-permissions", "--mode", "auto", "--prompt", "{prompt}"],
+      "command": [
+        "agy",
+        "--print",
+        "--dangerously-skip-permissions",
+        "--mode",
+        "auto",
+        "--prompt",
+        "{prompt}"
+      ],
       "enabled": true,
       "headless": true,
       "costTier": "premium",
-      "strengths": ["architecture", "refactor", "reasoning", "frontend", "large"],
-      "weaknesses": ["slow"],
+      "strengths": [
+        "architecture",
+        "refactor",
+        "reasoning",
+        "frontend",
+        "large"
+      ],
+      "weaknesses": [
+        "slow"
+      ],
       "minComplexity": 4,
       "maxComplexity": 5,
       "strictMinComplexity": true,
       "weight": 1.2,
-      "timeoutSec": 1800
+      "timeoutSec": 1800,
+      "defaultModel": "gemini-4-hydrogen-high",
+      "modelArgs": [
+        "--model",
+        "{model}"
+      ],
+      "models": [
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low"
+      ],
+      "note": "Gemini CLI. Pass --model or use agentbus.py session --model."
     }
   ]
 }

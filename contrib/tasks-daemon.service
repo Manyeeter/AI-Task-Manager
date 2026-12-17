@@ -1,0 +1,12 @@
+[Unit]
+Description=AI Task Manager scheduler daemon (manyeeter.tasks)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 %h/.config/omarchy/plugins/manyeeter.tasks/tasksd.py daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

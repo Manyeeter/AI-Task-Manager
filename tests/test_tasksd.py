@@ -1,0 +1,546 @@
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_DIR))
+
+import tasksd  # noqa: E402
+
+
+class TasksdPhase1Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.usage = self.root / "usage"
+        self.agents_cfg = self.root / "agents.json"
+        self.state.mkdir()
+        self.usage.mkdir()
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TASKS_STATE_DIR": str(self.state),
+                "TASKS_USAGE_DIR": str(self.usage),
+                "TASKS_AGENTS_FILE": str(self.agents_cfg),
+                "TASKS_BOOT_ID": "boot-1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.agents_cfg.write_text(json.dumps({
+            "limitThreshold": 0.85,
+            "maxAttempts": 4,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "name": "Echo",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('ok')"],
+                    "enabled": True,
+                    "headless": True,
+                    "costTier": "free",
+                    "strengths": ["frontend", "docs"],
+                    "weaknesses": [],
+                    "minComplexity": 1,
+                    "maxComplexity": 5,
+                    "weight": 1.0,
+                }
+            ],
+        }))
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_tag_matches_word_boundaries(self):
+        self.assertFalse(tasksd.tag_matches("frontend", "require prefix explanation"))
+        self.assertFalse(tasksd.tag_matches("docs", "docker container"))
+        self.assertFalse(tasksd.tag_matches("testing", "prefixing string"))
+        self.assertTrue(tasksd.tag_matches("frontend", "build ui layout"))
+        self.assertTrue(tasksd.tag_matches("docs", "update readme doc"))
+
+    def test_limit_error_in_log_reads_tail_past_64kb(self):
+        log_path = self.root / "log.txt"
+        padding = b"a" * (90 * 1024)
+        log_path.write_bytes(padding + b"\nError: rate limit exceeded\n")
+        self.assertTrue(tasksd.limit_error_in_log(log_path, 0))
+        self.assertFalse(tasksd.limit_error_in_log(log_path, len(padding) + 50))
+
+    def test_read_split_renames_invalid_structure_to_split_invalid(self):
+        job = self.state / "jobs" / "t1"
+        job.mkdir(parents=True)
+        for payload in (
+            '{"subtasks": []}',
+            '{"subtasks": "nope"}',
+            '{"subtasks": [{"title": "  "}]}',
+            '{not valid json',
+        ):
+            split_path = job / "split.json"
+            invalid_path = job / "split.invalid"
+            if invalid_path.exists():
+                invalid_path.unlink()
+            split_path.write_text(payload)
+            self.assertIsNone(tasksd.read_split(job))
+            self.assertFalse(split_path.exists())
+            self.assertTrue(invalid_path.exists())
+
+    def test_prompt_placeholder_no_resubstitution_and_file_placeholders(self):
+        workdir = self.root / "proj"
+        workdir.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import pathlib, sys; "
+                            "print(sys.argv[1]); "
+                            "pathlib.Path(sys.argv[2], 'result.md').write_text('done\\n')"
+                        ),
+                        "{prompt}",
+                        "{job_dir}",
+                        "{prompt_file}",
+                        "{plugin_dir}",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ]
+        }))
+        store = tasksd.load_store()
+        task = tasksd.new_task(store, "Literal {plugin_dir} and {job_dir}", workdir=str(workdir))
+        rt = {"pid": 1, "running": {}, "lastTick": 0, "cooldowns": {}}
+        procs = {}
+        tasksd.start_task(store, task, "echoagent", tasksd.load_agents(), rt, procs)
+        proc = procs["t1"]
+        proc.wait(timeout=5)
+        log_text = (self.state / "jobs" / "t1" / "log.txt").read_text()
+        self.assertIn("Literal {plugin_dir} and {job_dir}", log_text)
+        self.assertNotIn(f"Literal {tasksd.PLUGIN_DIR}", log_text)
+        self.assertTrue(rt["running"]["t1"]["startTime"])
+
+    def test_handoffs_do_not_consume_failure_attempts(self):
+        store = tasksd.load_store()
+        task = tasksd.new_task(store, "Long task")
+        rt = {"pid": 1, "running": {}, "lastTick": 0, "cooldowns": {}}
+        procs = {}
+        for _ in range(5):
+            task["attempts"] = int(task.get("attempts", 0)) + 1
+            rt["running"][task["id"]] = {"agent": "echoagent", "pid": 0, "pgid": 0}
+            tasksd.requeue(store, task, "echoagent", "handoff-near-limit", rt, procs)
+        self.assertEqual(task["attempts"], 0)
+        self.assertEqual(task["handoffs"], 5)
+        self.assertEqual(task["status"], "queued")
+
+    def test_reboot_requeues_without_signaling_recycled_pid(self):
+        # Spawn a benign sleeper to represent an unrelated process owning a recycled PID.
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        try:
+            store = tasksd.load_store()
+            store["bootId"] = "boot-old"
+            task = tasksd.new_task(store, "Interrupted work")
+            task["status"] = "running"
+            task["assignee"] = "echoagent"
+            tasksd.save_store(store)
+            tasksd.save_runtime({
+                "pid": 999999,
+                "bootId": "boot-old",
+                "running": {
+                    "t1": {
+                        "agent": "echoagent",
+                        "pid": sleeper.pid,
+                        "pgid": sleeper.pid,
+                        "startTime": "different-start-time",
+                        "startedAt": 1.0,
+                    }
+                },
+                "cooldowns": {},
+            })
+            cfg = json.loads(self.agents_cfg.read_text())
+            cfg["agents"][0]["enabled"] = False
+            self.agents_cfg.write_text(json.dumps(cfg))
+            with mock.patch.dict(os.environ, {"TASKS_BOOT_ID": "boot-new"}):
+                changed = tasksd.tick({})
+            self.assertTrue(changed)
+            self.assertIsNone(sleeper.poll())  # Unrelated process was NOT killed.
+            reloaded = tasksd.load_store()
+            self.assertEqual(reloaded["tasks"][0]["status"], "queued")
+            self.assertEqual(reloaded["tasks"][0]["history"][-1]["reason"], "reboot")
+            rt = tasksd.load_runtime()
+            self.assertEqual(rt["bootId"], "boot-new")
+            self.assertEqual(rt["running"], {})
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+    def test_pid_alive_checks_start_time(self):
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        try:
+            real_start = tasksd.proc_start_time(sleeper.pid)
+            self.assertTrue(real_start)
+            self.assertTrue(tasksd.pid_alive(sleeper.pid, real_start))
+            self.assertFalse(tasksd.pid_alive(sleeper.pid, "9999999999"))
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+    def test_empty_result_on_zero_exit_records_failed_empty_result(self):
+        workdir = self.root / "proj"
+        workdir.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 1,
+            "requireResultFile": True,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('did nothing')"],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ],
+        }))
+        store = tasksd.load_store()
+        task = tasksd.new_task(store, "Needs result", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        procs["t1"].wait(timeout=5)
+        tasksd.tick(procs)
+        after = tasksd.load_store()["tasks"][0]
+        self.assertEqual(after["status"], "failed")
+        self.assertEqual(after["history"][-1]["event"], "failed-empty-result")
+
+    def test_ensure_daemon_respects_daemon_lock(self):
+        lock_path = self.state / "daemon.lock"
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(tasksd.daemon_lock_held())
+            self.assertFalse(tasksd.ensure_daemon())
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        self.assertFalse(tasksd.daemon_lock_held())
+
+
+class TasksdPhase2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.usage = self.root / "usage"
+        self.xdg_cfg = self.root / "xdg_config"
+        self.agents_cfg = self.root / "agents.json"
+        self.state.mkdir()
+        self.usage.mkdir()
+        self.xdg_cfg.mkdir()
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TASKS_STATE_DIR": str(self.state),
+                "TASKS_USAGE_DIR": str(self.usage),
+                "TASKS_AGENTS_FILE": str(self.agents_cfg),
+                "XDG_CONFIG_HOME": str(self.xdg_cfg),
+                "TASKS_BOOT_ID": "boot-1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_workdir_collision_and_parent_child_exclusion(self):
+        proj = self.root / "repo"
+        sub = proj / "subdir"
+        other = self.root / "other"
+        sub.mkdir(parents=True)
+        other.mkdir()
+        cfg = {
+            "limitThreshold": 0.85,
+            "allowConcurrentWorkdir": False,
+            "agents": [
+                {"id": "a1", "binary": sys.executable, "enabled": True, "headless": True},
+                {"id": "a2", "binary": sys.executable, "enabled": True, "headless": True},
+            ],
+        }
+        store = tasksd.load_store()
+        t1 = tasksd.new_task(store, "Task 1", workdir=str(proj))
+        t2 = tasksd.new_task(store, "Task 2", workdir=str(sub))
+        t3 = tasksd.new_task(store, "Task 3", workdir=str(other))
+        t1["status"] = "running"
+        rt = {"running": {"t1": {"agent": "a1", "workdir": str(proj.resolve())}}, "cooldowns": {}}
+        self.assertIsNone(tasksd.choose_agent(store, t2, cfg, {}, rt))
+        self.assertEqual(tasksd.choose_agent(store, t3, cfg, {}, rt), "a2")
+
+        cfg["allowConcurrentWorkdir"] = True
+        self.assertEqual(tasksd.choose_agent(store, t2, cfg, {}, rt), "a2")
+
+    def test_tasks_without_workdir_do_not_block_free_agents(self):
+        cfg = {
+            "limitThreshold": 0.85,
+            "allowConcurrentWorkdir": False,
+            "agents": [
+                {"id": "a1", "binary": sys.executable, "enabled": True, "headless": True},
+                {"id": "a2", "binary": sys.executable, "enabled": True, "headless": True},
+            ],
+        }
+        store = tasksd.load_store()
+        t1 = tasksd.new_task(store, "Running machine task")
+        t2 = tasksd.new_task(store, "Queued machine task")
+        t1["status"] = "running"
+        rt = {"running": {"t1": {"agent": "a1", "workdir": str(Path.home().resolve())}}, "cooldowns": {}}
+        self.assertEqual(tasksd.choose_agent(store, t2, cfg, {}, rt), "a2")
+
+        # An explicit project folder still waits for a running task in the same folder.
+        t3 = tasksd.new_task(store, "Project task", workdir=str(self.root))
+        t4 = tasksd.new_task(store, "Second project task", workdir=str(self.root))
+        t3["status"] = "running"
+        rt = {"running": {"t3": {"agent": "a1", "workdir": str(self.root.resolve())}}, "cooldowns": {}}
+        self.assertIsNone(tasksd.choose_agent(store, t4, cfg, {}, rt))
+
+    def test_layered_config_merge_from_xdg_config_home(self):
+        user_cfg_path = self.xdg_cfg / "omarchy" / "tasks" / "agents.json"
+        user_cfg_path.parent.mkdir(parents=True)
+        user_cfg_path.write_text(json.dumps({
+            "pollSeconds": 3.0,
+            "agents": [
+                {"id": "claude", "enabled": False},
+                {"id": "pi", "weight": 2.5},
+                {"id": "custom", "binary": sys.executable, "command": [sys.executable, "-c", "pass"]},
+            ],
+        }))
+        with mock.patch.dict(os.environ, {"TASKS_AGENTS_FILE": ""}):
+            cfg = tasksd.load_agents()
+        self.assertEqual(cfg["pollSeconds"], 3.0)
+        by_id = {p["id"]: p for p in cfg["agents"]}
+        self.assertFalse(by_id["claude"]["enabled"])
+        self.assertEqual(by_id["claude"]["costTier"], "premium")
+        self.assertEqual(by_id["pi"]["weight"], 2.5)
+        self.assertIn("custom", by_id)
+
+    def test_ready_check_evaluation_and_usage_override(self):
+        cred = self.xdg_cfg / "auth.json"
+        profile = {
+            "id": "myagent",
+            "binary": sys.executable,
+            "enabled": True,
+            "headless": True,
+            "readyCheck": {
+                "envAny": ["TEST_AGENT_KEY"],
+                "filesAny": [str(cred)],
+            },
+        }
+        with mock.patch.dict(os.environ, {"TEST_AGENT_KEY": ""}):
+            self.assertFalse(tasksd.agent_status(profile, {}, 0.85)["ready"])
+            # Empty JSON dict should not count as configured.
+            cred.write_text("{}")
+            self.assertFalse(tasksd.agent_status(profile, {}, 0.85)["ready"])
+            # Populated JSON file marks agent ready.
+            cred.write_text('{"token": "abc"}')
+            self.assertTrue(tasksd.agent_status(profile, {}, 0.85)["ready"])
+            # Usage file ready=false overrides local files authoritatively.
+            self.assertFalse(tasksd.agent_status(profile, {"myagent": {"ready": False}}, 0.85)["ready"])
+        with mock.patch.dict(os.environ, {"TEST_AGENT_KEY": "secret"}):
+            cred.unlink()
+            self.assertTrue(tasksd.agent_status(profile, {}, 0.85)["ready"])
+
+    def test_max_usage_percent_normalizes_0_to_1_and_0_to_100(self):
+        self.assertAlmostEqual(tasksd.max_usage_percent({"limits": [{"percent": 0.42}]}), 0.42)
+        self.assertAlmostEqual(tasksd.max_usage_percent({"limits": [{"percent": 85}]}), 0.85)
+        self.assertAlmostEqual(tasksd.max_usage_percent({"limits": [{"percent": 150}]}), 1.0)
+        self.assertAlmostEqual(tasksd.max_usage_percent({"limits": [{"percent": -5}]}), 0.0)
+
+
+class TasksdPhase3Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.usage = self.root / "usage"
+        self.agents_cfg = self.root / "agents.json"
+        self.state.mkdir()
+        self.usage.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('ok')"],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ]
+        }))
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TASKS_STATE_DIR": str(self.state),
+                "TASKS_USAGE_DIR": str(self.usage),
+                "TASKS_AGENTS_FILE": str(self.agents_cfg),
+                "TASKS_BOOT_ID": "boot-1",
+                "TASKS_NO_NOTIFY": "1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        tasksd._AGENTS_CACHE["sig"] = None
+        tasksd._AGENTS_CACHE["cfg"] = None
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_idle_tick_performs_zero_disk_writes(self):
+        # First tick initializes bootId / runtime.json.
+        tasksd.tick({}, daemon_pid=12345)
+        rt_path = self.state / "runtime.json"
+        tasks_path = self.state / "tasks.json"
+        self.assertTrue(rt_path.exists())
+        rt_stat_1 = rt_path.stat()
+        tasks_existed = tasks_path.exists()
+        with mock.patch.object(tasksd, "load_usage", side_effect=AssertionError("should not scan usage when idle")):
+            changed = tasksd.tick({}, daemon_pid=12345)
+        self.assertFalse(changed)
+        rt_stat_2 = rt_path.stat()
+        self.assertEqual((rt_stat_1.st_ino, rt_stat_1.st_mtime_ns), (rt_stat_2.st_ino, rt_stat_2.st_mtime_ns))
+        self.assertEqual(tasks_path.exists(), tasks_existed)
+
+    def test_cleanup_job_dir_on_delete_and_clear_completed(self):
+        store = tasksd.load_store()
+        t1 = tasksd.new_task(store, "One")
+        t2 = tasksd.new_task(store, "Two")
+        t2["status"] = "done"
+        tasksd.save_store(store)
+        (self.state / "jobs" / t1["id"]).mkdir(parents=True)
+        (self.state / "jobs" / t1["id"] / "log.txt").write_text("hi\n")
+        (self.state / "jobs" / t2["id"]).mkdir(parents=True)
+        (self.state / "jobs" / t2["id"] / "result.md").write_text("done\n")
+
+        tasksd.cmd_delete(type("Args", (), {"id": t1["id"]})())
+        self.assertFalse((self.state / "jobs" / t1["id"]).exists())
+        tasksd.cmd_clear_completed(type("Args", (), {})())
+        self.assertFalse((self.state / "jobs" / t2["id"]).exists())
+
+    def test_pause_resume_retry_show_logs_doctor(self):
+        store = tasksd.load_store()
+        t = tasksd.new_task(store, "Broken task")
+        t["status"] = "failed"
+        t["attempts"] = 4
+        t["failedAt"] = 100.0
+        tasksd.save_store(store)
+        job = self.state / "jobs" / t["id"]
+        job.mkdir(parents=True)
+        (job / "log.txt").write_text("line1\nline2\nline3\n")
+        (job / "result.md").write_text("partial\n")
+
+        # Global pause prevents starting queued tasks.
+        tasksd.cmd_pause(type("Args", (), {"id": None})())
+        self.assertTrue(tasksd.load_runtime()["paused"])
+        tasksd.cmd_retry(type("Args", (), {"id": t["id"]})())
+        reloaded = tasksd.load_store()["tasks"][0]
+        self.assertEqual(reloaded["status"], "queued")
+        self.assertEqual(reloaded["attempts"], 0)
+        tasksd.tick({})
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")  # still paused
+
+        # Per-task pause/resume works too.
+        tasksd.cmd_pause(type("Args", (), {"id": t["id"]})())
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "paused")
+        tasksd.cmd_resume(type("Args", (), {"id": t["id"]})())
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")
+
+        # Resume global queue.
+        tasksd.cmd_resume(type("Args", (), {"id": None})())
+        self.assertFalse(tasksd.load_runtime()["paused"])
+
+        # CLI show / logs / doctor return 0 and emit valid output.
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(tasksd.cmd_show(type("Args", (), {"id": t["id"]})()), 0)
+        shown = json.loads(buf.getvalue())
+        self.assertEqual(shown["result"], "partial")
+        self.assertIn("line3", shown["logTail"])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(tasksd.cmd_logs(type("Args", (), {"id": t["id"], "lines": 2})()), 0)
+        self.assertEqual(buf.getvalue().splitlines(), ["line2", "line3"])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(tasksd.cmd_doctor(type("Args", (), {"json": True})()), 0)
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(doc["agents"][0]["id"], "echoagent")
+
+    def test_pause_keeps_progress_stop_deletes_it_and_start_requeues(self):
+        store = tasksd.load_store()
+        t = tasksd.new_task(store, "Work in progress")
+        t["attempts"] = 2
+        t["handoffs"] = 1
+        t["lastAgent"] = "echoagent"
+        tasksd.save_store(store)
+        job = self.state / "jobs" / t["id"]
+        job.mkdir(parents=True)
+        (job / "progress.md").write_text("step 1\n")
+        (job / "result.md").write_text("partial\n")
+        (job / "log.txt").write_text("line\n")
+
+        # Pause keeps progress and does not get scheduled by a tick.
+        tasksd.cmd_pause(type("Args", (), {"id": t["id"]})())
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "paused")
+        self.assertTrue((job / "progress.md").is_file())
+        tasksd.tick({})
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "paused")
+
+        # Resume queues the paused task again.
+        tasksd.cmd_resume(type("Args", (), {"id": t["id"]})())
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")
+
+        # Stop deletes the job folder and resets progress counters.
+        tasksd.cmd_stop(type("Args", (), {"id": t["id"]})())
+        stopped = tasksd.load_store()["tasks"][0]
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertEqual(stopped["attempts"], 0)
+        self.assertEqual(stopped["handoffs"], 0)
+        self.assertNotIn("lastAgent", stopped)
+        self.assertFalse(job.exists())
+        tasksd.tick({})
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "stopped")
+
+        # Start queues the stopped task.
+        tasksd.cmd_start(type("Args", (), {"id": t["id"]})())
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")
+
+    def test_daemon_log_rotation_and_retention_pruning(self):
+        log_path = self.state / "daemon.log"
+        log_path.write_bytes(b"x" * 100)
+        tasksd.rotate_daemon_log(max_bytes=50)
+        self.assertFalse(log_path.exists())
+        self.assertTrue((self.state / "daemon.log.1").exists())
+
+        store = tasksd.load_store()
+        for i in range(4):
+            t = tasksd.new_task(store, f"Done {i}")
+            t["status"] = "done"
+            t["updatedAt"] = f"2026-01-0{i+1}T00:00:00+00:00"
+            (self.state / "jobs" / t["id"]).mkdir(parents=True)
+        removed = tasksd.prune_completed_tasks(store, {"maxCompleted": 2})
+        self.assertEqual(removed, ["t1", "t2"])
+        self.assertEqual([t["id"] for t in store["tasks"]], ["t3", "t4"])
+        self.assertFalse((self.state / "jobs" / "t1").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
