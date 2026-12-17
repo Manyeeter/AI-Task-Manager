@@ -42,6 +42,63 @@ import tasksd  # noqa: E402
 
 VALID_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MAX_MESSAGE_CHARS = 20000
+DEFAULT_MAX_CONCURRENT_SESSIONS = 2
+DEFAULT_MAX_SESSION_SECONDS = 900
+DEFAULT_MAX_ASK_BYTES = 32768
+DEFAULT_ASK_TIMEOUT_SEC = 180
+DEFAULT_MAX_OUTPUT_CHARS = 16000
+DEFAULT_SESSION_RETAIN_HOURS = 24.0
+DEFAULT_MAX_RETAINED_SESSIONS = 50
+
+
+def _env_or_cfg_num(env_name: str, cfg: dict, key: str, default, cast):
+    raw_env = os.environ.get(env_name, "").strip()
+    if raw_env:
+        try:
+            return cast(raw_env)
+        except ValueError:
+            pass
+    val = cfg.get(key)
+    if val is not None:
+        try:
+            return cast(val)
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def bus_limits(cfg: dict | None = None) -> dict:
+    cfg = cfg if cfg is not None else tasksd.load_agents()
+    return {
+        "maxConcurrentSessions": _env_or_cfg_num(
+            "AGENTBUS_MAX_CONCURRENT_SESSIONS", cfg, "maxConcurrentSessions",
+            DEFAULT_MAX_CONCURRENT_SESSIONS, int,
+        ),
+        "maxSessionSeconds": _env_or_cfg_num(
+            "AGENTBUS_MAX_SESSION_SECONDS", cfg, "maxSessionSeconds",
+            DEFAULT_MAX_SESSION_SECONDS, float,
+        ),
+        "maxAskBytes": _env_or_cfg_num(
+            "AGENTBUS_MAX_ASK_BYTES", cfg, "maxAskBytes",
+            DEFAULT_MAX_ASK_BYTES, int,
+        ),
+        "defaultAskTimeoutSec": _env_or_cfg_num(
+            "AGENTBUS_ASK_TIMEOUT_SEC", cfg, "defaultAskTimeoutSec",
+            DEFAULT_ASK_TIMEOUT_SEC, float,
+        ),
+        "maxOutputChars": _env_or_cfg_num(
+            "AGENTBUS_MAX_OUTPUT_CHARS", cfg, "maxAskOutputChars",
+            DEFAULT_MAX_OUTPUT_CHARS, int,
+        ),
+        "sessionRetainHours": _env_or_cfg_num(
+            "AGENTBUS_SESSION_RETAIN_HOURS", cfg, "sessionRetainHours",
+            DEFAULT_SESSION_RETAIN_HOURS, float,
+        ),
+        "maxRetainedSessions": _env_or_cfg_num(
+            "AGENTBUS_MAX_RETAINED_SESSIONS", cfg, "maxRetainedSessions",
+            DEFAULT_MAX_RETAINED_SESSIONS, int,
+        ),
+    }
 
 
 def iso_now() -> str:
@@ -211,10 +268,60 @@ def _new_session_id() -> str:
     return "s" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
 
 
+def _active_sessions() -> list[dict]:
+    base = sessions_dir()
+    if not base.is_dir():
+        return []
+    active = []
+    for sdir in base.iterdir():
+        if (sdir / "meta.json").is_file():
+            st = session_state(sdir)
+            if st.get("status") == "running":
+                active.append(st)
+    return active
+
+
+def _extract_usage_from_log(log_path: Path) -> dict | None:
+    """Best-effort parse of structured token/cost metadata from session output tail."""
+    try:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as fh:
+            if size > 32768:
+                fh.seek(size - 32768)
+            tail = fh.read(32768).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        s = line.strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        out = {}
+        for k in ("tokens", "input_tokens", "output_tokens", "total_tokens", "cost", "total_cost_usd"):
+            if k in obj and isinstance(obj[k], (int, float, dict)):
+                out[k] = obj[k]
+        if out:
+            return out
+    return None
+
+
 def start_session(agent: str, model: str, prompt: str, cwd: str,
-                  timeout: float, complexity: int | None = None) -> tuple[str, Path]:
+                  timeout: float, complexity: int | None = None,
+                  force: bool = False, is_ask: bool = False) -> tuple[str, Path]:
     agent = check_name(agent, "agent")
     cfg = tasksd.load_agents()
+    limits = bus_limits(cfg)
+    max_ask_bytes = int(limits["maxAskBytes"])
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if not force and max_ask_bytes > 0 and prompt_bytes > max_ask_bytes:
+        raise SystemExit(
+            f"Prompt exceeds maxAskBytes ({prompt_bytes} > {max_ask_bytes} bytes); pass --force to override"
+        )
     profile = find_profile(cfg, agent)
     if not profile:
         raise SystemExit(f"Unknown agent: {agent} (see: agentbus.py agents)")
@@ -228,60 +335,83 @@ def start_session(agent: str, model: str, prompt: str, cwd: str,
     if model_req and models and model_req not in models:
         print(f"Note: model {model_req!r} is not in the listed models for {agent!r}: "
               f"{', '.join(models)}", file=sys.stderr)
-    sid = _new_session_id()
-    sdir = sessions_dir() / sid
-    sdir.mkdir(parents=True, exist_ok=True)
-    prompt_file = sdir / "prompt.txt"
-    prompt_file.write_text(prompt)
-    cmd = build_command(
-        profile, prompt=prompt, prompt_file=prompt_file, job_dir=sdir,
-        model=effective_model if supports_model else "",
-    )
-    if not cmd:
-        raise SystemExit(f"Agent {agent!r} has no command configured")
+
+    max_session_sec = float(limits["maxSessionSeconds"])
+    if timeout <= 0:
+        if is_ask:
+            timeout = float(limits["defaultAskTimeoutSec"])
+        else:
+            timeout = float(profile.get("timeoutSec") or cfg.get("defaultTimeoutSec") or 1800)
+        if not force and max_session_sec > 0 and timeout > max_session_sec:
+            timeout = max_session_sec
+    elif not force and max_session_sec > 0 and timeout > max_session_sec:
+        print(f"Note: clamping timeout {int(timeout)}s to maxSessionSeconds ({int(max_session_sec)}s).",
+              file=sys.stderr)
+        timeout = max_session_sec
+
     cwd_path = Path(os.path.expanduser(cwd or os.getcwd()))
     if not cwd_path.is_dir():
         cwd_path = Path.home()
-    if timeout <= 0:
-        timeout = float(profile.get("timeoutSec") or cfg.get("defaultTimeoutSec") or 1800)
-    meta = {
-        "id": sid,
-        "agent": agent,
-        "model": effective_model if supports_model else "",
-        "requestedModel": model_req,
-        "modelSupported": supports_model,
-        "cwd": str(cwd_path),
-        "startedAt": iso_now(),
-        "startedAtEpoch": time.time(),
-        "timeoutSec": timeout,
-        "cmd": cmd,
-        "pid": 0,
-        "pgid": 0,
-        "startTime": "",
-        "parentTask": os.environ.get("TASKS_TASK_ID", ""),
-        "parentSession": os.environ.get("TASKS_BUS_SESSION", ""),
-    }
-    write_json_atomic(sdir / "meta.json", meta)
-    child_env = dict(os.environ)
-    child_env.pop("TASKS_JOB_DIR", None)
-    child_env.pop("TASKS_TASK_ID", None)
-    child_env["TASKS_STATE_DIR"] = str(tasksd.state_dir())
-    if meta["parentTask"]:
-        child_env["TASKS_BUS_PARENT"] = meta["parentTask"]
-    child_env["TASKS_BUS_SESSION"] = sid
-    log = open(sdir / "output.log", "ab")
-    try:
-        proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "_exec", str(sdir)],
-            cwd=str(cwd_path), env=child_env, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+
+    with file_lock(sessions_dir() / ".lock"):
+        max_concurrent = int(limits["maxConcurrentSessions"])
+        if not force and max_concurrent > 0:
+            active = _active_sessions()
+            if len(active) >= max_concurrent:
+                raise SystemExit(
+                    f"Active session limit reached ({len(active)}/{max_concurrent}); "
+                    "wait/kill a session or pass --force to override"
+                )
+        sid = _new_session_id()
+        sdir = sessions_dir() / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        prompt_file = sdir / "prompt.txt"
+        prompt_file.write_text(prompt)
+        cmd = build_command(
+            profile, prompt=prompt, prompt_file=prompt_file, job_dir=sdir,
+            model=effective_model if supports_model else "",
         )
-    finally:
-        log.close()
-    meta["pid"] = proc.pid
-    meta["pgid"] = proc.pid
-    meta["startTime"] = tasksd.proc_start_time(proc.pid)
-    write_json_atomic(sdir / "meta.json", meta)
+        if not cmd:
+            raise SystemExit(f"Agent {agent!r} has no command configured")
+        meta = {
+            "id": sid,
+            "agent": agent,
+            "model": effective_model if supports_model else "",
+            "requestedModel": model_req,
+            "modelSupported": supports_model,
+            "promptBytes": prompt_bytes,
+            "cwd": str(cwd_path),
+            "startedAt": iso_now(),
+            "startedAtEpoch": time.time(),
+            "timeoutSec": timeout,
+            "cmd": cmd,
+            "pid": 0,
+            "pgid": 0,
+            "startTime": "",
+            "parentTask": os.environ.get("TASKS_TASK_ID", ""),
+            "parentSession": os.environ.get("TASKS_BUS_SESSION", ""),
+        }
+        write_json_atomic(sdir / "meta.json", meta)
+        child_env = dict(os.environ)
+        child_env.pop("TASKS_JOB_DIR", None)
+        child_env.pop("TASKS_TASK_ID", None)
+        child_env["TASKS_STATE_DIR"] = str(tasksd.state_dir())
+        if meta["parentTask"]:
+            child_env["TASKS_BUS_PARENT"] = meta["parentTask"]
+        child_env["TASKS_BUS_SESSION"] = sid
+        log = open(sdir / "output.log", "ab")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "_exec", str(sdir)],
+                cwd=str(cwd_path), env=child_env, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        finally:
+            log.close()
+        meta["pid"] = proc.pid
+        meta["pgid"] = proc.pid
+        meta["startTime"] = tasksd.proc_start_time(proc.pid)
+        write_json_atomic(sdir / "meta.json", meta)
     return sid, sdir
 
 
@@ -316,6 +446,23 @@ def cmd_exec(args) -> int:
                 rc = 124
     try:
         session_exit_path(sdir).write_text(str(rc))
+    except OSError:
+        pass
+    try:
+        latest_meta = load_json(sdir / "meta.json", meta) or meta
+        now_ep = time.time()
+        started_ep = float(latest_meta.get("startedAtEpoch") or now_ep)
+        latest_meta["finishedAt"] = iso_now()
+        latest_meta["finishedAtEpoch"] = now_ep
+        latest_meta["durationSec"] = round(max(0.0, now_ep - started_ep), 3)
+        latest_meta["exitCode"] = rc
+        out_log = sdir / "output.log"
+        if out_log.is_file():
+            latest_meta["outputBytes"] = out_log.stat().st_size
+            usage_info = _extract_usage_from_log(out_log)
+            if usage_info:
+                latest_meta["usage"] = usage_info
+        write_json_atomic(sdir / "meta.json", latest_meta)
     except OSError:
         pass
     return rc
@@ -371,10 +518,12 @@ def cmd_session_start(args) -> int:
         args.agent, getattr(args, "model", "") or "", prompt,
         getattr(args, "cwd", "") or "", float(getattr(args, "timeout", 0) or 0),
         complexity=raw_c if raw_c > 0 else None,
+        force=bool(getattr(args, "force", False)),
     )
+    meta = load_json(sdir / "meta.json", {}) or {}
     print(json.dumps({
-        "id": sid, "agent": args.agent, "log": str(sdir / "output.log"),
-        "dir": str(sdir),
+        "id": sid, "agent": args.agent, "model": meta.get("model", ""),
+        "log": str(sdir / "output.log"), "dir": str(sdir),
     }))
     return 0
 
@@ -445,6 +594,50 @@ def cmd_session_output(args) -> int:
     return 0
 
 
+def clean_sessions(max_age_hours: float | None = None, keep: int | None = None) -> list[str]:
+    import shutil
+    limits = bus_limits()
+    retain_h = float(limits["sessionRetainHours"]) if max_age_hours is None else float(max_age_hours)
+    keep_n = int(limits["maxRetainedSessions"]) if keep is None else int(keep)
+    base = sessions_dir()
+    if not base.is_dir():
+        return []
+    now = time.time()
+    finished: list[tuple[float, Path]] = []
+    for sdir in sorted(base.iterdir()):
+        if not sdir.is_dir() or not (sdir / "meta.json").is_file():
+            continue
+        st = session_state(sdir)
+        if st.get("status") == "running":
+            continue
+        ts = float(st.get("finishedAtEpoch") or st.get("startedAtEpoch") or sdir.stat().st_mtime)
+        finished.append((ts, sdir))
+    to_remove: set[Path] = set()
+    if retain_h >= 0:
+        cutoff = now - retain_h * 3600.0
+        for ts, sdir in finished:
+            if ts < cutoff:
+                to_remove.add(sdir)
+    remaining = [(ts, sdir) for ts, sdir in finished if sdir not in to_remove]
+    if keep_n >= 0 and len(remaining) > keep_n:
+        remaining.sort(key=lambda item: item[0])
+        for _ts, sdir in remaining[: len(remaining) - keep_n]:
+            to_remove.add(sdir)
+    removed_ids = []
+    for sdir in sorted(to_remove, key=lambda p: p.name):
+        shutil.rmtree(sdir, ignore_errors=True)
+        removed_ids.append(sdir.name)
+    return removed_ids
+
+
+def cmd_session_clean(args) -> int:
+    max_age = getattr(args, "max_age_hours", None)
+    keep = getattr(args, "keep", None)
+    removed = clean_sessions(max_age_hours=max_age, keep=keep)
+    print(json.dumps({"removed": removed, "count": len(removed)}))
+    return 0
+
+
 def cmd_session_kill(args) -> int:
     killed = kill_session(args.id)
     print(json.dumps({"id": args.id, "killed": killed}))
@@ -458,10 +651,21 @@ def cmd_ask(args) -> int:
         args.agent, getattr(args, "model", "") or "", prompt,
         getattr(args, "cwd", "") or "", float(getattr(args, "timeout", 0) or 0),
         complexity=raw_c if raw_c > 0 else None,
+        force=bool(getattr(args, "force", False)),
+        is_ask=True,
     )
-    state, sdir = wait_session(sid, float(getattr(args, "timeout", 0) or 0) + 30 if
-                               getattr(args, "timeout", 0) else 0)
+    meta = load_json(sdir / "meta.json", {}) or {}
+    wait_budget = float(meta.get("timeoutSec") or 180) + 30
+    state, sdir = wait_session(sid, wait_budget)
     output = read_output(sdir)
+    limits = bus_limits()
+    max_chars_arg = getattr(args, "max_output_chars", None)
+    max_chars = int(limits["maxOutputChars"]) if max_chars_arg is None else int(max_chars_arg)
+    if max_chars > 0 and len(output) > max_chars:
+        output = (
+            output[:max_chars]
+            + f"\n...[truncated to {max_chars} chars; full log: {sdir / 'output.log'}]"
+        )
     if output:
         sys.stdout.write(output)
         if not output.endswith("\n"):
@@ -494,7 +698,7 @@ def cmd_agents(_args) -> int:
     return 0
 
 
-def _add_session_args(p) -> None:
+def _add_session_args(p, include_max_output: bool = False) -> None:
     p.add_argument("--agent", required=True, help="Agent id from agents.json")
     p.add_argument("--model", default="", help="Model for this session (agent default if omitted)")
     p.add_argument("--complexity", type=int, default=0, help="Optional complexity (1-5) for modelsByComplexity")
@@ -502,6 +706,10 @@ def _add_session_args(p) -> None:
     p.add_argument("--prompt-file", default="", help="Read prompt from a file")
     p.add_argument("--cwd", default="", help="Working directory (default: current)")
     p.add_argument("--timeout", type=float, default=0, help="Timeout in seconds")
+    p.add_argument("--force", action="store_true", help="Bypass session concurrency / length / timeout caps")
+    if include_max_output:
+        p.add_argument("--max-output-chars", type=int, default=None,
+                       help="Cap printed output characters (0 for unlimited)")
 
 
 def main() -> int:
@@ -522,11 +730,11 @@ def main() -> int:
     p_inbox.set_defaults(func=cmd_inbox)
 
     p_ask = sub.add_parser("ask", help="Run another agent synchronously and print its reply")
-    _add_session_args(p_ask)
+    _add_session_args(p_ask, include_max_output=True)
     p_ask.set_defaults(func=cmd_ask)
 
     p_run = sub.add_parser("run", help="Alias of ask")
-    _add_session_args(p_run)
+    _add_session_args(p_run, include_max_output=True)
     p_run.set_defaults(func=cmd_ask)
 
     p_sess = sub.add_parser("session", help="Manage parallel agent sessions")
@@ -553,6 +761,13 @@ def main() -> int:
     p_kill = ssub.add_parser("kill", help="Terminate a session")
     p_kill.add_argument("id")
     p_kill.set_defaults(func=cmd_session_kill)
+
+    p_clean = ssub.add_parser("clean", help="Remove old finished session directories")
+    p_clean.add_argument("--max-age-hours", type=float, default=None,
+                         help="Delete finished sessions older than N hours")
+    p_clean.add_argument("--keep", type=int, default=None,
+                         help="Keep at most N newest finished sessions")
+    p_clean.set_defaults(func=cmd_session_clean)
 
     p_exec = sub.add_parser("_exec")
     p_exec.add_argument("session_dir")

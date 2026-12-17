@@ -965,9 +965,9 @@ def build_prompt(task: dict, job: Path, handlers: list, agent_id: str = "",
     if include_bus:
         teamwork = (
             "Teamwork (optional, use when it makes the task faster or more accurate):\n"
-            f"- Ask another agent a question and read its reply: python3 {bus} ask --agent opencode --model opencode/big-pickle --prompt \"...\"\n"
-            f"- Run several agents or models in parallel: python3 {bus} session start --agent agy --model gemini-4-hydrogen-high --prompt \"...\"\n"
-            f"  Then: python3 {bus} session list | session wait <id> | session output <id> | session kill <id>\n"
+            f"- Ask another agent a question and read its reply: python3 {bus} ask --agent opencode --model opencode/big-pickle --max-output-chars 8000 --prompt \"...\"\n"
+            f"- Run several agents or models in parallel (capped by maxConcurrentSessions): python3 {bus} session start --agent agy --model gemini-4-hydrogen-high --prompt \"...\"\n"
+            f"  Then: python3 {bus} session list | session wait <id> | session output <id> | session kill <id> | session clean\n"
             f"- Send a message to another agent: python3 {bus} send {me} <agent-id> \"text\" (use * to broadcast)\n"
             f"- Read your messages: python3 {bus} inbox {me}\n"
             f"- List agents and their models: python3 {bus} agents\n"
