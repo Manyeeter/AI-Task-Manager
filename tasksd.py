@@ -218,6 +218,60 @@ def jobs_dir() -> Path:
     return state_dir() / "jobs"
 
 
+def metrics_path() -> Path:
+    return state_dir() / "metrics.jsonl"
+
+
+def _run_log_bytes(job: Path, offset: int = 0) -> int | None:
+    try:
+        size = (job / "log.txt").stat().st_size
+        return max(0, size - max(0, int(offset or 0)))
+    except OSError:
+        return None
+
+
+def record_metric(
+    event: str,
+    task: dict,
+    *,
+    agent: str = "",
+    model: str = "",
+    duration_s: float | None = None,
+    exit_code: int | None = None,
+    bytes_log: int | None = None,
+    error_class: str = "",
+    reason: str = "",
+) -> None:
+    rec: dict = {
+        "ts": now_iso(),
+        "epoch": round(time.time(), 3),
+        "event": event,
+        "taskId": str(task.get("id") or ""),
+        "agent": str(agent or ""),
+        "model": str(model or ""),
+        "complexity": int(task.get("complexity", 1) or 1),
+        "attempts": int(task.get("attempts", 0) or 0),
+        "handoffs": int(task.get("handoffs", 0) or 0),
+    }
+    if duration_s is not None:
+        rec["duration_s"] = round(max(0.0, float(duration_s)), 3)
+    if exit_code is not None:
+        rec["exitCode"] = int(exit_code)
+    if bytes_log is not None:
+        rec["bytes_log"] = int(bytes_log)
+    if error_class:
+        rec["errorClass"] = str(error_class)
+    if reason:
+        rec["reason"] = str(reason)
+    try:
+        path = metrics_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
 def read_boot_id() -> str:
     override = os.environ.get("TASKS_BOOT_ID")
     if override is not None:
@@ -1251,6 +1305,7 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
         "startedAt": time.time(), "logOffset": log_offset,
     }
     procs[task["id"]] = proc
+    record_metric("task_started", task, agent=agent_id, model=model)
 
 
 def read_split(job: Path):
@@ -1321,6 +1376,17 @@ def requeue(store: dict, task: dict, agent: str, event: str, rt: dict, procs: di
         # Handoffs are quota/timeout transfers, not execution failures.
         task["attempts"] = max(0, int(task.get("attempts", 0)) - 1)
         task["handoffs"] = int(task.get("handoffs", 0)) + 1
+        started_at = float((info or {}).get("startedAt") or time.time())
+        dur = max(0.0, time.time() - started_at)
+        b_log = _run_log_bytes(jobs_dir() / task["id"], int((info or {}).get("logOffset", 0) or 0))
+        record_metric(
+            "task_handoff", task,
+            agent=agent,
+            model=str((info or {}).get("model") or ""),
+            duration_s=dur,
+            bytes_log=b_log,
+            reason=event,
+        )
     task["order"] = top_order(store, task.get("priority", "medium"), task["id"]) - 1
     add_history(task, event, agent=agent)
 
@@ -1537,6 +1603,14 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                 terminate_proc(procs.pop(tid, None), info)
                 rt["running"].pop(tid, None)
                 apply_split(store, task, job, subs)
+                dur_split = max(0.0, time.time() - float(info.get("startedAt", time.time())))
+                record_metric(
+                    "task_split", task,
+                    agent=agent_id,
+                    model=str(info.get("model") or ""),
+                    duration_s=dur_split,
+                    bytes_log=_run_log_bytes(job, int(info.get("logOffset", 0) or 0)),
+                )
                 send_notification(cfg, "Task Split", f"{task['title']} -> {len(subs)} subtasks")
                 changed = True
                 continue
@@ -1558,6 +1632,10 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
             info_done = rt["running"].pop(tid, None) or {}
             procs.pop(tid, None)
             task["assignee"] = ""
+            now_end = time.time()
+            dur_s = max(0.0, now_end - float(info_done.get("startedAt", now_end)))
+            run_model = str(info_done.get("model") or "")
+            bytes_log = _run_log_bytes(job, int(info_done.get("logOffset", 0) or 0))
             require_result = bool(profile.get("requireResultFile", cfg.get("requireResultFile", True)))
             auto_summarize = bool(profile.get("autoSummarizeResult", cfg.get("autoSummarizeResult", False)))
             result_ok = True
@@ -1575,16 +1653,20 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                 task["status"] = "done"
                 _clear_task_failure_state(task)
                 done_extra = {"agent": agent_id}
-                if info_done.get("model"):
-                    done_extra["model"] = info_done["model"]
+                if run_model:
+                    done_extra["model"] = run_model
                 if auto_summarized:
                     done_extra["autoSummarized"] = True
                 add_history(task, "done", **done_extra)
+                record_metric(
+                    "task_completed", task,
+                    agent=agent_id, model=run_model,
+                    duration_s=dur_s, exit_code=0, bytes_log=bytes_log,
+                )
                 send_notification(cfg, "Task Done", f"{task['title']} ({agent_id})")
             else:
                 log_tail = read_log_tail(job / "log.txt", int(info_done.get("logOffset", 0)))
                 error_class = classify_failure(rc, log_tail, empty_result=(rc == 0 and not result_ok))
-                now_end = time.time()
                 if error_class == "quota_limit":
                     rt["cooldowns"][agent_id] = now_end + limit_cooldown
                     rt.setdefault("nearLimitCache", {})[agent_id] = now_end + limit_cooldown
@@ -1613,12 +1695,24 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                         if delay > 0:
                             task["nextEligibleAt"] = now_end + delay
                     add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
+                    record_metric(
+                        "task_retry", task,
+                        agent=agent_id, model=run_model,
+                        duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
+                        error_class=error_class,
+                    )
                 else:
                     task["status"] = "failed"
                     task["lastAgent"] = agent_id
                     task["failedAt"] = now_end
                     task.pop("nextEligibleAt", None)
                     add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
+                    record_metric(
+                        "task_failed", task,
+                        agent=agent_id, model=run_model,
+                        duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
+                        error_class=error_class,
+                    )
                     send_notification(cfg, "Task Failed", f"{task['title']} ({agent_id})")
             changed = True
 
@@ -2225,6 +2319,155 @@ def cmd_agents(_args) -> int:
     return 0
 
 
+def summarize_metrics(days: float = 7.0, now: float | None = None) -> dict:
+    now_ts = time.time() if now is None else now
+    cutoff = (now_ts - float(days) * 86400.0) if days and days > 0 else 0.0
+    path = metrics_path()
+    events: list[dict] = []
+    if path.is_file():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ep = float(rec.get("epoch") or _parse_iso_ts(rec.get("ts", "")) or 0)
+                    if cutoff > 0 and ep < cutoff:
+                        continue
+                    events.append(rec)
+        except OSError:
+            pass
+
+    totals = {
+        "events": len(events),
+        "started": 0,
+        "completed": 0,
+        "retried": 0,
+        "failed": 0,
+        "handoffs": 0,
+        "splits": 0,
+        "avgDurationSec": None,
+        "successRate": None,
+    }
+    dur_sum = 0.0
+    dur_cnt = 0
+    by_agent: dict[str, dict] = {}
+    by_agent_model: dict[str, dict] = {}
+
+    def _bucket(mapping: dict, key: str, extra: dict) -> dict:
+        if key not in mapping:
+            mapping[key] = {
+                **extra,
+                "started": 0,
+                "completed": 0,
+                "retried": 0,
+                "failed": 0,
+                "handoffs": 0,
+                "splits": 0,
+                "totalLogBytes": 0,
+                "errorClasses": {},
+                "_durSum": 0.0,
+                "_durCnt": 0,
+            }
+        return mapping[key]
+
+    ev_map = {
+        "task_started": "started",
+        "task_completed": "completed",
+        "task_retry": "retried",
+        "task_failed": "failed",
+        "task_handoff": "handoffs",
+        "task_split": "splits",
+    }
+
+    for rec in events:
+        ev = str(rec.get("event") or "")
+        field = ev_map.get(ev)
+        if not field:
+            continue
+        totals[field] += 1
+        agent = str(rec.get("agent") or "(unknown)")
+        model = str(rec.get("model") or "(default)")
+        am_key = f"{agent} | {model}"
+        ab = _bucket(by_agent, agent, {"agent": agent})
+        amb = _bucket(by_agent_model, am_key, {"agent": agent, "model": model})
+        for b in (ab, amb):
+            b[field] += 1
+            if isinstance(rec.get("bytes_log"), (int, float)):
+                b["totalLogBytes"] += int(rec["bytes_log"])
+            ec = str(rec.get("errorClass") or "")
+            if ec:
+                b["errorClasses"][ec] = b["errorClasses"].get(ec, 0) + 1
+            if isinstance(rec.get("duration_s"), (int, float)):
+                b["_durSum"] += float(rec["duration_s"])
+                b["_durCnt"] += 1
+        if isinstance(rec.get("duration_s"), (int, float)):
+            dur_sum += float(rec["duration_s"])
+            dur_cnt += 1
+
+    if dur_cnt > 0:
+        totals["avgDurationSec"] = round(dur_sum / dur_cnt, 2)
+    finished_total = totals["completed"] + totals["failed"]
+    if finished_total > 0:
+        totals["successRate"] = round(totals["completed"] / finished_total, 4)
+
+    def _finalize(mapping: dict) -> list[dict]:
+        rows = []
+        for _k, b in sorted(mapping.items()):
+            dc = b.pop("_durCnt")
+            ds = b.pop("_durSum")
+            b["avgDurationSec"] = round(ds / dc, 2) if dc > 0 else None
+            fin = b["completed"] + b["failed"]
+            b["successRate"] = round(b["completed"] / fin, 4) if fin > 0 else None
+            rows.append(b)
+        return rows
+
+    return {
+        "days": days,
+        "metricsFile": str(metrics_path()),
+        "totals": totals,
+        "byAgent": _finalize(by_agent),
+        "byAgentModel": _finalize(by_agent_model),
+    }
+
+
+def cmd_stats(args) -> int:
+    days = float(getattr(args, "days", 7) or 7)
+    summary = summarize_metrics(days=days)
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+        return 0
+    t = summary["totals"]
+    sr = f"{t['successRate'] * 100:.1f}%" if t["successRate"] is not None else "n/a"
+    avg_d = f"{t['avgDurationSec']}s" if t["avgDurationSec"] is not None else "n/a"
+    print(f"Task stats (last {days:g} days) | file={summary['metricsFile']}")
+    print(
+        f"Totals: started={t['started']} completed={t['completed']} retried={t['retried']} "
+        f"failed={t['failed']} handoffs={t['handoffs']} splits={t['splits']} "
+        f"success={sr} avg_dur={avg_d}"
+    )
+    if not summary["byAgentModel"]:
+        print("No metrics events recorded in window.")
+        return 0
+    print("By agent / model:")
+    for row in summary["byAgentModel"]:
+        r_sr = f"{row['successRate'] * 100:.1f}%" if row["successRate"] is not None else "n/a"
+        r_dur = f"{row['avgDurationSec']}s" if row["avgDurationSec"] is not None else "n/a"
+        errs = f" errors={row['errorClasses']}" if row["errorClasses"] else ""
+        print(
+            f"  - {row['agent']} ({row['model']}): started={row['started']} done={row['completed']} "
+            f"retry={row['retried']} fail={row['failed']} handoff={row['handoffs']} "
+            f"success={r_sr} avg={r_dur}{errs}"
+        )
+    return 0
+
+
 def cmd_tick(_args) -> int:
     changed = tick({})
     print(json.dumps({"changed": changed}))
@@ -2304,6 +2547,11 @@ def main() -> int:
     p_doc = sub.add_parser("doctor")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_stats = sub.add_parser("stats")
+    p_stats.add_argument("--days", type=float, default=7.0)
+    p_stats.add_argument("--json", action="store_true")
+    p_stats.set_defaults(func=cmd_stats)
 
     p_once = sub.add_parser("daemon")
     p_once.set_defaults(func=lambda _a: daemon_loop())

@@ -885,6 +885,57 @@ class TasksdPhase3Tests(unittest.TestCase):
         tasksd.tick(procs)
         self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")
 
+    def test_metrics_jsonl_and_stats_command(self):
+        workdir = self.root / "proj"
+        workdir.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 2,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; print('working'); pathlib.Path(sys.argv[1]).write_text('done\\n')",
+                        "{job_dir}/result.md",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "defaultModel": "m-fast",
+                    "modelArgs": ["--model", "{model}"],
+                }
+            ],
+        }))
+        store = tasksd.load_store()
+        t = tasksd.new_task(store, "Record metrics", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        procs[t["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+
+        metrics_file = self.state / "metrics.jsonl"
+        self.assertTrue(metrics_file.is_file())
+        rows = [json.loads(line) for line in metrics_file.read_text().splitlines() if line.strip()]
+        events = [r["event"] for r in rows]
+        self.assertIn("task_started", events)
+        self.assertIn("task_completed", events)
+        comp = next(r for r in rows if r["event"] == "task_completed")
+        self.assertEqual(comp["agent"], "echoagent")
+        self.assertEqual(comp["model"], "m-fast")
+        self.assertGreaterEqual(comp["bytes_log"], 1)
+
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = tasksd.cmd_stats(type("Args", (), {"days": 7, "json": True})())
+        self.assertEqual(rc, 0)
+        summary = json.loads(buf.getvalue())
+        self.assertEqual(summary["totals"]["completed"], 1)
+        self.assertEqual(summary["totals"]["successRate"], 1.0)
+        self.assertEqual(summary["byAgentModel"][0]["model"], "m-fast")
+
 
 if __name__ == "__main__":
     unittest.main()
