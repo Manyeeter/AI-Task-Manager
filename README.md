@@ -131,7 +131,7 @@ python3 "$P" stop
 
 | Command | Arguments / Flags | Description |
 | :--- | :--- | :--- |
-| `add` | `<title>` `[--notes TEXT]` `[--priority low\|medium\|high]` `[--workdir PATH]` `[--paused]` `[--agent ID]` `[--model MODEL]` | Add a queued (or paused) task and wake the daemon |
+| `add` | `<title>` `[--notes TEXT]` `[--priority low\|medium\|high]` `[--workdir PATH]` `[--paused]` `[--agent ID]` `[--model MODEL]` `[--allow-bus]` | Add a queued (or paused) task and wake the daemon |
 | `edit` | `<id>` `[--title TEXT]` `[--notes TEXT]` `[--priority ...]` `[--workdir PATH]` `[--status queued\|paused\|stopped\|done\|failed\|split]` `[--agent ID]` `[--model MODEL]` | Update task fields, recompute complexity, and stop running process if status leaves `running` |
 | `priority` | `<id>` `<low\|medium\|high>` | Shorthand to update a task's priority |
 | `retry` | `<id>` | Reset `attempts` and re-queue a failed or completed task |
@@ -146,6 +146,7 @@ python3 "$P" stop
 | `list` | — | Output ordered tasks, running jobs, and global `paused` flag as JSON |
 | `agents` | — | Output each agent's status (`installed`, `enabled`, `headless`, `ready`, `nearLimit`, `busyWith`, `onCooldown`) |
 | `doctor` | `[--json]` | Inspect OS/boot detection, `tmux`, paths, daemon status, and each agent's binary/`readyCheck` status |
+| `stats` | `[--days N]` `[--json]` | Summarize task runs, success rate, avg duration, handoffs, and failures by agent/model from `metrics.jsonl` |
 | `tick` | — | Run a single scheduler pass |
 | `daemon` | — | Run the foreground scheduler loop (`SIGUSR1` wakes immediately; adaptive active/idle polling) |
 | `ensure-daemon` | — | Start `daemon` detached in the background if `daemon.lock` is not held |
@@ -155,11 +156,11 @@ python3 "$P" stop
 
 ## Agent Bus & Parallel Sessions (`agentbus.py`)
 
-Agents can talk to each other and open several sessions with different agents/models while working on a task. Every generated task prompt includes a short reminder of these commands.
+Agents can talk to each other and open several sessions with different agents/models while working on a task. First-run task prompts include a concise reminder of these commands (resume prompts omit it unless `allowBus` or `includeBusInstructions: "always"` is set).
 
 - **Ask another agent (synchronous)**: runs a one-shot headless session with the chosen agent/model and prints its output, so the calling agent can read the reply.
   ```bash
-  python3 agentbus.py ask --agent opencode --model opencode/big-pickle --prompt "Review this plan"
+  python3 agentbus.py ask --agent opencode --model opencode/big-pickle --max-output-chars 8000 --prompt "Review this plan"
   python3 agentbus.py ask --agent agy --model gemini-4-hydrogen-high --prompt-file question.md
   ```
 - **Start several sessions in parallel (async)**:
@@ -170,8 +171,9 @@ Agents can talk to each other and open several sessions with different agents/mo
   python3 agentbus.py session wait <id>
   python3 agentbus.py session output <id> --lines 40
   python3 agentbus.py session kill <id>
+  python3 agentbus.py session clean --max-age-hours 24 --keep 50
   ```
-  Each session runs in its own process group with its own output log and timeout, and does not touch the task queue or `jobs/` folders. Freebuff sessions use the tmux adapter; its CLI picks its own model, so `--model` is ignored for Freebuff.
+  Each session runs in its own process group with its own output log and timeout, and does not touch the task queue or `jobs/` folders. Freebuff sessions use the tmux adapter; its CLI picks its own model, so `--model` is ignored for Freebuff. Concurrent sessions are capped at `maxConcurrentSessions` (default `2`) and prompts at `maxAskBytes` (default `32768`) unless `--force` is passed.
 - **Mailboxes**:
   ```bash
   python3 agentbus.py send opencode agy "check the parser change in src/foo.py"
@@ -181,7 +183,7 @@ Agents can talk to each other and open several sessions with different agents/mo
   ```
 - **List agents and models**: `python3 agentbus.py agents`
 
-Options shared by `ask`/`run`/`session start`: `--agent ID`, `--model M`, `--prompt TEXT` or `--prompt-file PATH` (or stdin), `--cwd DIR`, `--timeout SEC`.
+Options shared by `ask`/`run`/`session start`: `--agent ID`, `--model M`, `--complexity N`, `--prompt TEXT` or `--prompt-file PATH` (or stdin), `--cwd DIR`, `--timeout SEC`, `--force` (and `--max-output-chars N` for `ask`/`run`).
 
 ---
 
@@ -216,8 +218,19 @@ Top-level keys in your user file override the base defaults, and entries in `"ag
 | `maxAttempts` | `4` | Execution failure attempts before marking a task `failed` (handoffs do not count) |
 | `defaultTimeoutSec` | `1800` | Fallback per-run timeout in seconds |
 | `limitCooldownSec` | `900` | Cooldown applied to an agent after a rate/quota error in logs |
+| `authCooldownSec` | `3600` | Cooldown applied to an agent after `auth` or `missing_binary` failures |
 | `retryFailedCooldownSec` | `120` | Delay before retrying a `failed` task on the same `lastAgent` |
+| `retryBackoffBaseSec` | `10` | Base exponential backoff delay (`nextEligibleAt`) for repeated `unknown` failures |
+| `retryBackoffMaxSec` | `300` | Maximum per-task retry backoff delay in seconds |
 | `requireResultFile` | `true` | Require non-empty `result.md` on `rc == 0` (also configurable per agent) |
+| `autoSummarizeResult` | `false` | When `rc == 0` and `result.md` is missing/empty, auto-summarize from `progress.md` tail (also per agent) |
+| `promptMode` | `"auto"` | Prompt verbosity: `"auto"` (lean on resume/retry), `"full"`, or `"lean"` |
+| `includeBusInstructions` | `"first-run"` | Include teamwork/bus commands: `"first-run"`, `"always"`, or `"never"` (overridden by task `allowBus`) |
+| `maxConcurrentSessions` | `2` | Max simultaneous `agentbus.py` sessions (override with `--force` or `AGENTBUS_MAX_CONCURRENT_SESSIONS`) |
+| `maxSessionSeconds` | `900` | Hard timeout cap for `agentbus.py` sessions (`AGENTBUS_MAX_SESSION_SECONDS`) |
+| `maxAskBytes` | `32768` | Maximum prompt size in bytes for `agentbus.py` (`AGENTBUS_MAX_ASK_BYTES`) |
+| `defaultAskTimeoutSec` | `180` | Default timeout for synchronous `agentbus.py ask` calls (`AGENTBUS_ASK_TIMEOUT_SEC`) |
+| `maxAskOutputChars` | `16000` | Default stdout character cap for `agentbus.py ask` (`AGENTBUS_MAX_OUTPUT_CHARS`) |
 | `allowConcurrentWorkdir` | `false` | Allow multiple agents to run concurrently in the same or overlapping project folders. Tasks with no `workdir` set are treated as general jobs and never block other agents. |
 | `clearOnReboot` | `true` | Clear `done`/`split` tasks on system reboot |
 | `retainCompletedHours` | `0` | Automatically prune completed tasks older than N hours (`0` = disabled) |
@@ -236,6 +249,7 @@ Command templates support single-pass substitution for:
 Agent profiles may also set:
 - `defaultModel` — Model used when a task does not set `--model`.
 - `models` — List of model ids the agent CLI accepts (shown by `agentbus.py agents`).
+- `modelsByComplexity` — Optional rules selecting a model by task complexity (`1–5`) when `--model` is omitted, e.g. `[{"min": 1, "max": 2, "model": "opencode/deepseek-v4.1-flash-free"}, {"min": 3, "max": 4, "model": "opencode/big-pickle"}]` or `{"1-2": "...", "3-4": "..."}`. Recommended tiering: fast/free models for complexity `1–2`, `opencode/big-pickle` for `3–4`, `gemini-4-hydrogen-high` for `agy` `4`, and `gemini-4-hydrogen-xhigh` reserved for `5`.
 - `modelArgs` — Extra argv tokens inserted before the prompt when a model is set, e.g. `["--model", "{model}"]`.
 
 Agent profiles may also define a declarative `readyCheck` object:
@@ -254,7 +268,8 @@ Agent profiles may also define a declarative `readyCheck` object:
 By default, runtime state is stored under `$XDG_STATE_HOME/omarchy/tasks` (`~/.local/state/omarchy/tasks`):
 
 - `tasks.json` — Persistent task list, sequence counter, and `bootId`.
-- `runtime.json` — Active daemon PID, `bootId`, `paused` flag, running job metadata (`startTime`, `workdir`), cooldowns, and `lastTick`.
+- `runtime.json` — Active daemon PID, `bootId`, `paused` flag, running job metadata (`startTime`, `workdir`, `model`), cooldowns, near-limit/unhealthy caches, and `lastTick`.
+- `metrics.jsonl` — Append-only structured run events (`task_started`, `task_completed`, `task_retry`, `task_failed`, `task_handoff`, `task_split`) consumed by `tasksd.py stats`.
 - `daemon.pid`, `daemon.lock`, `daemon.log` (`daemon.log.1`), `tasks.lock`, `runner.py` — Daemon lock/process management, log rotation (>2 MB), and exit-code wrapper.
 - `jobs/<task_id>/` — Per-task artifacts: `prompt.md`, `progress.md`, `result.md`, `split.json` (`split.done` / `split.invalid` / `split.ignored`), `exit_code`, and `log.txt`.
 - `bus/<agent>.jsonl`, `bus/public.jsonl`, `bus/<agent>.cursor` — Agent-to-agent mailbox messages and read cursors.
