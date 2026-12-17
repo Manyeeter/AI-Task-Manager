@@ -775,6 +775,48 @@ def has_workdir_conflict(task: dict, rt: dict, tasks_by_id: dict, cfg: dict) -> 
     return False
 
 
+def _task_in_backoff(task: dict, now: float) -> bool:
+    try:
+        return float(task.get("nextEligibleAt") or 0) > now
+    except (TypeError, ValueError):
+        return False
+
+
+def task_has_eligible_agent_now(
+    task: dict,
+    cfg: dict,
+    usage: dict,
+    rt: dict,
+    *,
+    exclude_agents: set[str] | None = None,
+    statuses: dict | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return True if at least one agent is eligible for this task right now (ignoring busy/workdir locks)."""
+    now = time.time() if now is None else now
+    threshold = float(cfg.get("limitThreshold", 0.85))
+    cooldowns = rt.get("cooldowns") or {}
+    pinned = str(task.get("pinnedAgent") or "").strip()
+    for profile in cfg.get("agents", []):
+        if not profile.get("enabled", True) or not profile.get("id"):
+            continue
+        aid = profile["id"]
+        if pinned and aid != pinned:
+            continue
+        if exclude_agents and aid in exclude_agents:
+            continue
+        try:
+            if float(cooldowns.get(aid, 0) or 0) > now:
+                continue
+        except (TypeError, ValueError):
+            pass
+        status = statuses[aid] if (statuses and aid in statuses) else agent_status(profile, usage, threshold)
+        if not (status["installed"] and status["ready"]) or status["nearLimit"]:
+            continue
+        return True
+    return False
+
+
 def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
                  allow_below_min: bool = False,
                  exclude_agents: set[str] | None = None,
@@ -1283,14 +1325,18 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
         # 2. Start waiting tasks on free agents only (no preemption), in strict
         # priority order: Failed High > High > Failed medium > medium > Failed low > low.
         # Within each rank, prefer complexity-matched agents first before
-        # falling back to idle agents below strictMinComplexity. Never start a
-        # lower-ranked task if a higher-ranked waiting task is still present.
+        # falling back to idle agents below strictMinComplexity. Only block
+        # lower ranks when waiting tasks in this rank are actually schedulable
+        # (so an unschedulable high task does not starve lower-priority work).
         if not rt.get("paused"):
             sorted_tasks = ordered_tasks(store)
             for target_status, prio in SCHEDULE_RANKS:
+                started_this_rank = False
                 for allow_below_min in (False, True):
                     for task in sorted_tasks:
                         if task.get("status") != target_status or task_priority(task) != prio:
+                            continue
+                        if _task_in_backoff(task, now):
                             continue
                         exclude = None
                         if target_status == "failed" and task.get("lastAgent"):
@@ -1312,12 +1358,33 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                             task["assignee"] = ""
                             add_history(task, "retry-idle")
                         start_task(store, task, agent_id, cfg, rt, procs)
+                        started_this_rank = True
                         changed = True
-                if any(
-                    t.get("status") == target_status and task_priority(t) == prio
-                    for t in store.get("tasks", [])
-                ):
-                    break
+                still_waiting = [
+                    t for t in store.get("tasks", [])
+                    if t.get("status") == target_status and task_priority(t) == prio
+                ]
+                if still_waiting:
+                    blocked_by_running_conflict = False
+                    runnable_no_free_agent = False
+                    for t in still_waiting:
+                        if _task_in_backoff(t, now):
+                            continue
+                        exclude = None
+                        if target_status == "failed" and t.get("lastAgent"):
+                            failed_at = float(t.get("failedAt", 0) or 0)
+                            if (now - failed_at) < retry_failed_cooldown:
+                                exclude = {str(t["lastAgent"])}
+                        if task_has_eligible_agent_now(
+                            t, cfg, usage, rt,
+                            exclude_agents=exclude, statuses=statuses, now=now,
+                        ):
+                            if has_workdir_conflict(t, rt, tasks_by_id, cfg):
+                                blocked_by_running_conflict = True
+                            else:
+                                runnable_no_free_agent = True
+                    if started_this_rank or blocked_by_running_conflict or runnable_no_free_agent:
+                        break
 
         has_active = bool(rt["running"]) or (
             not rt.get("paused") and any(t.get("status") in ("queued", "failed") for t in store.get("tasks", []))

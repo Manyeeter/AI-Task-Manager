@@ -541,6 +541,78 @@ class TasksdPhase3Tests(unittest.TestCase):
         self.assertEqual([t["id"] for t in store["tasks"]], ["t3", "t4"])
         self.assertFalse((self.state / "jobs" / "t1").exists())
 
+    def test_blocked_high_task_does_not_starve_medium_task(self):
+        self.agents_cfg.write_text(json.dumps({
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "import time; time.sleep(0.2)"],
+                    "enabled": True,
+                    "headless": True,
+                },
+                {
+                    "id": "missingagent",
+                    "binary": "definitely_missing_binary_xyz_123",
+                    "command": ["definitely_missing_binary_xyz_123", "{prompt}"],
+                    "enabled": True,
+                    "headless": True,
+                },
+            ]
+        }))
+        store = tasksd.load_store()
+        t_high = tasksd.new_task(store, "Blocked high", priority="high", pinned_agent="missingagent")
+        t_med = tasksd.new_task(store, "Runnable medium", priority="medium")
+        tasksd.save_store(store)
+        procs = {}
+        changed = tasksd.tick(procs)
+        try:
+            self.assertTrue(changed)
+            reloaded = {t["id"]: t for t in tasksd.load_store()["tasks"]}
+            self.assertEqual(reloaded[t_high["id"]]["status"], "queued")
+            self.assertEqual(reloaded[t_med["id"]]["status"], "running")
+            self.assertEqual(reloaded[t_med["id"]]["assignee"], "echoagent")
+        finally:
+            for p in procs.values():
+                p.terminate()
+                p.wait(timeout=5)
+
+    def test_schedulable_high_task_waiting_on_busy_agent_still_blocks_lower_rank(self):
+        self.agents_cfg.write_text(json.dumps({
+            "agents": [
+                {
+                    "id": "a1",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "import time; time.sleep(0.3)"],
+                    "enabled": True,
+                    "headless": True,
+                },
+                {
+                    "id": "a2",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "import time; time.sleep(0.3)"],
+                    "enabled": True,
+                    "headless": True,
+                },
+            ]
+        }))
+        store = tasksd.load_store()
+        t_run = tasksd.new_task(store, "Running on a1", priority="high", pinned_agent="a1")
+        t_high = tasksd.new_task(store, "Waiting high for a1", priority="high", pinned_agent="a1")
+        t_med = tasksd.new_task(store, "Medium pinned to a2", priority="medium", pinned_agent="a2")
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        try:
+            reloaded = {t["id"]: t for t in tasksd.load_store()["tasks"]}
+            self.assertEqual(reloaded[t_run["id"]]["status"], "running")
+            self.assertEqual(reloaded[t_high["id"]]["status"], "queued")
+            self.assertEqual(reloaded[t_med["id"]]["status"], "queued")
+        finally:
+            for p in procs.values():
+                p.terminate()
+                p.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
