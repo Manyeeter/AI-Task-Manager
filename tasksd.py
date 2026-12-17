@@ -84,8 +84,46 @@ LIMIT_ERROR_MARKERS = (
     "free usage limit reached",
     "usage limit reached",
     "rate limit exceeded",
+    "rate_limit_error",
     "quota exceeded",
     "insufficient_quota",
+    "429 too many requests",
+    "credit balance is too low",
+    "out of credits",
+)
+
+AUTH_ERROR_MARKERS = (
+    "unauthorized",
+    "authentication failed",
+    "invalid api key",
+    "invalid_api_key",
+    "api key missing",
+    "api key not found",
+    "not logged in",
+    "please login",
+    "please log in",
+    "login required",
+    "auth required",
+    "401 unauthorized",
+    "403 forbidden",
+    "expired token",
+    "invalid credentials",
+)
+
+MISSING_BINARY_MARKERS = (
+    "command not found",
+    "executable file not found",
+    "no such file or directory",
+    "filenotfounderror",
+    ": not found",
+    "[agentbus] failed to start",
+)
+
+TIMEOUT_ERROR_MARKERS = (
+    "timed out",
+    "timeout expired",
+    "timeoutexpired",
+    "deadline exceeded",
 )
 
 
@@ -454,7 +492,8 @@ def max_usage_percent(rec: dict) -> float:
     return peak
 
 
-def agent_status(profile: dict, usage: dict, threshold: float) -> dict:
+def agent_status(profile: dict, usage: dict, threshold: float,
+                 rt: dict | None = None, now: float | None = None) -> dict:
     cmd = profile.get("command") or []
     binary = str(profile.get("binary") or (cmd[0] if cmd else "")).strip()
     installed = bool(binary) and shutil.which(binary) is not None
@@ -466,6 +505,21 @@ def agent_status(profile: dict, usage: dict, threshold: float) -> dict:
     rec = usage.get(uid) or usage.get(aid) or {}
     ready = evaluate_ready_check(profile, usage)
     near = max_usage_percent(rec) >= threshold
+    if rt is not None:
+        now_ts = time.time() if now is None else now
+        try:
+            if float((rt.get("nearLimitCache") or {}).get(aid, 0) or 0) > now_ts:
+                near = True
+        except (TypeError, ValueError):
+            pass
+        unhealthy = (rt.get("unhealthyAgents") or {}).get(aid)
+        if isinstance(unhealthy, dict):
+            try:
+                if float(unhealthy.get("until", 0) or 0) > now_ts:
+                    if unhealthy.get("reason") == "auth" or (unhealthy.get("reason") == "missing_binary" and not installed):
+                        ready = False
+            except (TypeError, ValueError):
+                pass
     return {
         "installed": installed,
         "enabled": enabled,
@@ -1142,6 +1196,8 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     handlers = [e.get("agent") for e in task.get("history", [])
                 if str(e.get("event", "")).startswith("handoff") and e.get("agent")]
     prompt = build_prompt(task, job, handlers, agent_id=agent_id, cfg=cfg)
+    task.pop("lastErrorClass", None)
+    task.pop("nextEligibleAt", None)
     prompt_file = job / "prompt.md"
     prompt_file.write_text(prompt)
     model = resolve_model(
@@ -1269,17 +1325,58 @@ def requeue(store: dict, task: dict, agent: str, event: str, rt: dict, procs: di
     add_history(task, event, agent=agent)
 
 
-def limit_error_in_log(log_path: Path, offset: int) -> bool:
+def read_log_tail(log_path: Path, offset: int, max_bytes: int = 65536) -> str:
     try:
         with open(log_path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            start = max(max(0, offset), size - 65536)
+            start = max(max(0, offset), size - max_bytes)
             fh.seek(start)
-            chunk = fh.read(65536).decode("utf-8", errors="replace").lower()
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def limit_error_in_log(log_path: Path, offset: int) -> bool:
+    chunk = read_log_tail(log_path, offset).lower()
+    return any(marker in chunk for marker in LIMIT_ERROR_MARKERS)
+
+
+def classify_failure(rc: int | None, log_tail: str, empty_result: bool = False) -> str:
+    if rc == 0 and empty_result:
+        return "empty_result"
+    lower = (log_tail or "").lower()
+    if any(marker in lower for marker in LIMIT_ERROR_MARKERS):
+        return "quota_limit"
+    if any(marker in lower for marker in AUTH_ERROR_MARKERS):
+        return "auth"
+    if rc == 127 or any(marker in lower for marker in MISSING_BINARY_MARKERS):
+        return "missing_binary"
+    if rc == 124 or any(marker in lower for marker in TIMEOUT_ERROR_MARKERS):
+        return "timeout"
+    return "unknown"
+
+
+def try_auto_summarize_result(job: Path, max_lines: int = 40) -> bool:
+    prog_path = job / "progress.md"
+    try:
+        raw = prog_path.read_text(errors="replace").strip()
     except OSError:
         return False
-    return any(marker in chunk for marker in LIMIT_ERROR_MARKERS)
+    if not raw:
+        return False
+    tail_lines = raw.splitlines()[-max_lines:]
+    summary = (
+        "# Result (auto-summarized)\n\n"
+        "Auto-generated from `progress.md` after the agent exited 0 without writing `result.md`.\n\n"
+        + "\n".join(tail_lines)
+        + "\n"
+    )
+    try:
+        (job / "result.md").write_text(summary)
+        return True
+    except OSError:
+        return False
 
 
 def send_notification(cfg: dict, title: str, body: str) -> None:
@@ -1308,6 +1405,11 @@ def rotate_daemon_log(max_bytes: int = 2 * 1024 * 1024) -> None:
         pass
 
 
+def _clear_task_failure_state(task: dict) -> None:
+    for key in ("failedAt", "nextEligibleAt", "lastErrorClass", "unknownFailures"):
+        task.pop(key, None)
+
+
 def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
     """One scheduler pass. Returns (tasks_changed, has_active_work)."""
     cfg = load_agents()
@@ -1315,7 +1417,10 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
     max_attempts = int(cfg.get("maxAttempts", 4))
     default_timeout = float(cfg.get("defaultTimeoutSec", 1800))
     limit_cooldown = float(cfg.get("limitCooldownSec", 900))
+    auth_cooldown = float(cfg.get("authCooldownSec", 3600))
     retry_failed_cooldown = float(cfg.get("retryFailedCooldownSec", 120))
+    backoff_base = float(cfg.get("retryBackoffBaseSec", 10))
+    backoff_max = float(cfg.get("retryBackoffMaxSec", 300))
     clear_on_reboot = bool(cfg.get("clearOnReboot", True))
     profiles = {p["id"]: p for p in cfg.get("agents", []) if p.get("id")}
     changed = False
@@ -1333,6 +1438,26 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
             for aid, until in (rt.get("cooldowns") or {}).items()
             if isinstance(until, (int, float)) and float(until) > now
         }
+        if rt.get("nearLimitCache"):
+            cleaned_nl = {
+                aid: float(until)
+                for aid, until in (rt.get("nearLimitCache") or {}).items()
+                if isinstance(until, (int, float)) and float(until) > now
+            }
+            if cleaned_nl:
+                rt["nearLimitCache"] = cleaned_nl
+            else:
+                rt.pop("nearLimitCache", None)
+        if rt.get("unhealthyAgents"):
+            cleaned_uh = {
+                aid: rec
+                for aid, rec in (rt.get("unhealthyAgents") or {}).items()
+                if isinstance(rec, dict) and float(rec.get("until", 0) or 0) > now
+            }
+            if cleaned_uh:
+                rt["unhealthyAgents"] = cleaned_uh
+            else:
+                rt.pop("unhealthyAgents", None)
         current_boot = read_boot_id()
         prev_rt_boot = str(rt.get("bootId") or "")
         if current_boot and prev_rt_boot and prev_rt_boot != current_boot:
@@ -1374,7 +1499,7 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
 
         usage = load_usage()
         statuses = {
-            aid: agent_status(profile, usage, threshold)
+            aid: agent_status(profile, usage, threshold, rt=rt, now=now)
             for aid, profile in profiles.items()
         }
 
@@ -1434,31 +1559,66 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
             procs.pop(tid, None)
             task["assignee"] = ""
             require_result = bool(profile.get("requireResultFile", cfg.get("requireResultFile", True)))
+            auto_summarize = bool(profile.get("autoSummarizeResult", cfg.get("autoSummarizeResult", False)))
             result_ok = True
+            auto_summarized = False
             if rc == 0 and require_result:
                 res_path = job / "result.md"
                 try:
                     result_ok = res_path.is_file() and bool(res_path.read_text(errors="replace").strip())
                 except OSError:
                     result_ok = False
+                if not result_ok and auto_summarize:
+                    auto_summarized = try_auto_summarize_result(job)
+                    result_ok = auto_summarized
             if rc == 0 and result_ok:
                 task["status"] = "done"
-                task.pop("failedAt", None)
-                add_history(task, "done", agent=agent_id)
+                _clear_task_failure_state(task)
+                done_extra = {"agent": agent_id}
+                if info_done.get("model"):
+                    done_extra["model"] = info_done["model"]
+                if auto_summarized:
+                    done_extra["autoSummarized"] = True
+                add_history(task, "done", **done_extra)
                 send_notification(cfg, "Task Done", f"{task['title']} ({agent_id})")
             else:
-                if rc != 0 and limit_error_in_log(job / "log.txt", int(info_done.get("logOffset", 0))):
-                    rt["cooldowns"][agent_id] = time.time() + limit_cooldown
+                log_tail = read_log_tail(job / "log.txt", int(info_done.get("logOffset", 0)))
+                error_class = classify_failure(rc, log_tail, empty_result=(rc == 0 and not result_ok))
+                now_end = time.time()
+                if error_class == "quota_limit":
+                    rt["cooldowns"][agent_id] = now_end + limit_cooldown
+                    rt.setdefault("nearLimitCache", {})[agent_id] = now_end + limit_cooldown
+                    if agent_id in statuses:
+                        statuses[agent_id]["nearLimit"] = True
+                elif error_class in ("auth", "missing_binary"):
+                    rt["cooldowns"][agent_id] = now_end + auth_cooldown
+                    rt.setdefault("unhealthyAgents", {})[agent_id] = {
+                        "reason": error_class,
+                        "at": now_end,
+                        "until": now_end + auth_cooldown,
+                    }
+                    if agent_id in statuses:
+                        statuses[agent_id]["ready"] = False
                 event_name = "failed-empty-result" if rc == 0 else ("retry" if int(task.get("attempts", 0)) < max_attempts else "failed")
+                task["lastErrorClass"] = error_class
+                if error_class == "unknown":
+                    task["unknownFailures"] = int(task.get("unknownFailures", 0)) + 1
+                else:
+                    task.pop("unknownFailures", None)
                 if int(task.get("attempts", 0)) < max_attempts:
                     task["status"] = "queued"
                     task["lastAgent"] = agent_id
-                    add_history(task, event_name, agent=agent_id, exitCode=rc)
+                    if error_class == "unknown" and int(task.get("unknownFailures", 0)) >= 2 and backoff_base > 0:
+                        delay = min(backoff_max, backoff_base * (2 ** (int(task["unknownFailures"]) - 2)))
+                        if delay > 0:
+                            task["nextEligibleAt"] = now_end + delay
+                    add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
                 else:
                     task["status"] = "failed"
                     task["lastAgent"] = agent_id
-                    task["failedAt"] = time.time()
-                    add_history(task, event_name, agent=agent_id, exitCode=rc)
+                    task["failedAt"] = now_end
+                    task.pop("nextEligibleAt", None)
+                    add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
                     send_notification(cfg, "Task Failed", f"{task['title']} ({agent_id})")
             changed = True
 
@@ -1496,6 +1656,7 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                             task["attempts"] = 0
                             task["status"] = "queued"
                             task["assignee"] = ""
+                            _clear_task_failure_state(task)
                             add_history(task, "retry-idle")
                         start_task(store, task, agent_id, cfg, rt, procs)
                         started_this_rank = True
@@ -1847,7 +2008,7 @@ def cmd_retry(args) -> int:
         task["attempts"] = 0
         task["status"] = "queued"
         task["assignee"] = ""
-        task.pop("failedAt", None)
+        _clear_task_failure_state(task)
         add_history(task, "retry-manual")
         save_store(store)
     wake_daemon()
@@ -1932,7 +2093,7 @@ def cmd_stop(args) -> int:
         task["assignee"] = ""
         task["attempts"] = 0
         task["handoffs"] = 0
-        task.pop("failedAt", None)
+        _clear_task_failure_state(task)
         task.pop("lastAgent", None)
         add_history(task, "stopped")
         save_store(store)
@@ -1952,7 +2113,7 @@ def cmd_start(args) -> int:
         task["assignee"] = ""
         task["attempts"] = 0
         task["handoffs"] = 0
-        task.pop("failedAt", None)
+        _clear_task_failure_state(task)
         add_history(task, "started-manual")
         save_store(store)
     wake_daemon()
@@ -1976,7 +2137,7 @@ def cmd_doctor(args) -> int:
         cmd = p.get("command") or []
         binary = str(p.get("binary") or (cmd[0] if cmd else "")).strip()
         resolved_bin = shutil.which(binary) if binary else None
-        st = agent_status(p, usage, threshold)
+        st = agent_status(p, usage, threshold, rt=rt)
         aid = p["id"]
         rc = p.get("readyCheck")
         uid = str(rc.get("usageId") or aid) if isinstance(rc, dict) else aid
@@ -2049,7 +2210,7 @@ def cmd_agents(_args) -> int:
             "strictMinComplexity": bool(p.get("strictMinComplexity", False)),
             "busyWith": occupied.get(p["id"], ""),
             "onCooldown": float((rt.get("cooldowns") or {}).get(p["id"], 0) or 0) > time.time(),
-            **agent_status(p, usage, threshold),
+            **agent_status(p, usage, threshold, rt=rt),
         }
         if p.get("defaultModel"):
             entry["defaultModel"] = p["defaultModel"]

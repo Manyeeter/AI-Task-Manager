@@ -746,6 +746,145 @@ class TasksdPhase3Tests(unittest.TestCase):
         self.assertIn("You are completing one task", full_prompt)
         self.assertNotIn("Teamwork", full_prompt)
 
+    def test_classify_failure_and_error_backoff_and_auto_summarize(self):
+        self.assertEqual(tasksd.classify_failure(0, "", empty_result=True), "empty_result")
+        self.assertEqual(tasksd.classify_failure(1, "429 Too Many Requests"), "quota_limit")
+        self.assertEqual(tasksd.classify_failure(1, "401 Unauthorized: invalid api key"), "auth")
+        self.assertEqual(tasksd.classify_failure(127, "foo: command not found"), "missing_binary")
+        self.assertEqual(tasksd.classify_failure(124, "timed out after 60s"), "timeout")
+        self.assertEqual(tasksd.classify_failure(1, "SyntaxError in foo.py"), "unknown")
+
+        workdir = self.root / "proj"
+        workdir.mkdir()
+
+        # 1) autoSummarizeResult=True salvages empty result from progress.md
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 2,
+            "requireResultFile": True,
+            "autoSummarizeResult": True,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1], 'progress.md').write_text('step A\\nstep B\\n')",
+                        "{job_dir}",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ],
+        }))
+        store = tasksd.load_store()
+        t_auto = tasksd.new_task(store, "Auto summarize", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        procs[t_auto["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        after_auto = tasksd.load_store()["tasks"][0]
+        self.assertEqual(after_auto["status"], "done")
+        self.assertTrue(after_auto["history"][-1].get("autoSummarized"))
+        res_text = (self.state / "jobs" / t_auto["id"] / "result.md").read_text()
+        self.assertIn("auto-summarized", res_text)
+        self.assertIn("step B", res_text)
+
+        # 2) empty_result when autoSummarizeResult=False retries with explicit reminder
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 2,
+            "requireResultFile": True,
+            "autoSummarizeResult": False,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('no result')"],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ],
+        }))
+        store = {"schemaVersion": 1, "seq": 0, "tasks": []}
+        t_emp = tasksd.new_task(store, "Missing result", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        procs[t_emp["id"]].wait(timeout=5)
+        # First tick handles attempt 1 empty-result AND immediately starts attempt 2.
+        tasksd.tick(procs)
+        mid = tasksd.load_store()["tasks"][0]
+        self.assertEqual(mid["status"], "running")
+        self.assertEqual(mid["attempts"], 2)
+        self.assertEqual(mid["history"][-2]["event"], "failed-empty-result")
+        retry_prompt = (self.state / "jobs" / t_emp["id"] / "prompt.md").read_text()
+        self.assertIn("without writing", retry_prompt)
+        procs[t_emp["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+
+        # 3) auth failure marks agent unhealthy / on long cooldown
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 3,
+            "authCooldownSec": 3600,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "import sys; print('401 Unauthorized'); sys.exit(1)"],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ],
+        }))
+        store = {"schemaVersion": 1, "seq": 0, "tasks": []}
+        t_auth = tasksd.new_task(store, "Auth fail", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        tasksd.tick(procs)
+        procs[t_auth["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        rt = tasksd.load_runtime()
+        self.assertIn("echoagent", rt.get("cooldowns", {}))
+        self.assertEqual(rt.get("unhealthyAgents", {}).get("echoagent", {}).get("reason"), "auth")
+
+        # 4) repeated unknown failures set nextEligibleAt exponential backoff
+        (self.state / "runtime.json").unlink(missing_ok=True)
+        self.agents_cfg.write_text(json.dumps({
+            "maxAttempts": 4,
+            "retryBackoffBaseSec": 60,
+            "retryBackoffMaxSec": 300,
+            "agents": [
+                {
+                    "id": "echoagent",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "import sys; print('boom'); sys.exit(1)"],
+                    "enabled": True,
+                    "headless": True,
+                }
+            ],
+        }))
+        store = {"schemaVersion": 1, "seq": 0, "tasks": []}
+        t_unk = tasksd.new_task(store, "Crash twice", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+        # Attempt 1 starts -> wait -> tick handles failure 1 (no backoff) and starts attempt 2 immediately.
+        tasksd.tick(procs)
+        procs[t_unk["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        t_after_1 = tasksd.load_store()["tasks"][0]
+        self.assertEqual(t_after_1["unknownFailures"], 1)
+        self.assertEqual(t_after_1["status"], "running")
+        self.assertEqual(t_after_1["attempts"], 2)
+        # Attempt 2 fails -> sets nextEligibleAt backoff so attempt 3 does NOT start immediately.
+        procs[t_unk["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        t_after_2 = tasksd.load_store()["tasks"][0]
+        self.assertEqual(t_after_2["unknownFailures"], 2)
+        self.assertEqual(t_after_2["status"], "queued")
+        self.assertGreater(t_after_2["nextEligibleAt"], 0)
+        tasksd.tick(procs)
+        self.assertEqual(tasksd.load_store()["tasks"][0]["status"], "queued")
+
 
 if __name__ == "__main__":
     unittest.main()
