@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -935,6 +936,358 @@ class TasksdPhase3Tests(unittest.TestCase):
         self.assertEqual(summary["totals"]["completed"], 1)
         self.assertEqual(summary["totals"]["successRate"], 1.0)
         self.assertEqual(summary["byAgentModel"][0]["model"], "m-fast")
+
+    def test_limit_reached_cascades_across_busy_and_exhausted_agents_to_next_agent(self):
+        workdir1 = self.root / "proj1"
+        workdir2 = self.root / "proj2"
+        workdir1.mkdir()
+        workdir2.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "limitThreshold": 0.85,
+            "hardLimitThreshold": 1.0,
+            "maxAttempts": 2,
+            "limitCooldownSec": 900,
+            "requireApprovalAgents": [],
+            "agents": [
+                {
+                    "id": "opencode",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import sys; print('Free usage limit reached'); sys.exit(1)",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.7,
+                    "minComplexity": 1,
+                    "maxComplexity": 4,
+                },
+                {
+                    "id": "freebuff",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import time; time.sleep(0.5)",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.4,
+                    "minComplexity": 1,
+                    "maxComplexity": 3,
+                },
+                {
+                    "id": "agy",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('done by agy\\n')",
+                        "{job_dir}/result.md",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.1,
+                    "minComplexity": 4,
+                    "maxComplexity": 5,
+                    "strictMinComplexity": True,
+                },
+            ],
+        }))
+        # agy is near weekly limit (89% >= 0.85) but still under hard limit (100%).
+        (self.usage / "agy.json").write_text(json.dumps({
+            "id": "agy",
+            "ready": True,
+            "limits": [
+                {"label": "Session (5-hour)", "percent": 0.0},
+                {"label": "Weekly (7-day)", "percent": 0.8932},
+            ],
+        }))
+
+        store = tasksd.load_store()
+        t_busy = tasksd.new_task(store, "Busy on freebuff", workdir=str(workdir1))
+        t_busy["status"] = "running"
+        t_busy["assignee"] = "freebuff"
+        t_pending = tasksd.new_task(store, "Fix tiny css bug", workdir=str(workdir2))
+        tasksd.save_store(store)
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        try:
+            tasksd.save_runtime({
+                "pid": 1,
+                "bootId": "boot-1",
+                "running": {
+                    t_busy["id"]: {
+                        "agent": "freebuff",
+                        "pid": sleeper.pid,
+                        "pgid": sleeper.pid,
+                        "startTime": tasksd.proc_start_time(sleeper.pid),
+                        "workdir": str(workdir1.resolve()),
+                        "startedAt": time.time(),
+                    }
+                },
+                "cooldowns": {},
+            })
+            procs = {t_busy["id"]: sleeper}
+
+            # 1) t_pending starts on opencode (highest weight).
+            tasksd.tick(procs)
+            procs[t_pending["id"]].wait(timeout=5)
+
+            # 2) opencode exits with quota_limit -> freebuff is busy -> switches to agy (despite nearLimit 89% and strictMinComplexity).
+            tasksd.tick(procs)
+            mid = {t["id"]: t for t in tasksd.load_store()["tasks"]}
+            self.assertEqual(mid[t_busy["id"]]["status"], "running")
+            self.assertEqual(mid[t_busy["id"]]["assignee"], "freebuff")
+            self.assertEqual(mid[t_pending["id"]]["status"], "running")
+            self.assertEqual(mid[t_pending["id"]]["assignee"], "agy")
+            self.assertEqual(mid[t_pending["id"]]["attempts"], 1)  # quota hit did not burn attempts
+            self.assertEqual(mid[t_pending["id"]]["handoffs"], 1)
+            self.assertEqual(mid[t_pending["id"]]["history"][-2]["event"], "handoff-quota-limit")
+
+            # 3) A subsequent tick while agy is still running must NOT kill agy with handoff-near-limit.
+            procs[t_pending["id"]].wait(timeout=5)
+            tasksd.tick(procs)
+            done = {t["id"]: t for t in tasksd.load_store()["tasks"]}
+            self.assertEqual(done[t_pending["id"]]["status"], "done")
+            self.assertEqual((self.state / "jobs" / t_pending["id"] / "result.md").read_text(), "done by agy\n")
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+    def test_all_agents_at_limit_keeps_task_queued_without_failing(self):
+        workdir = self.root / "proj"
+        workdir.mkdir()
+        self.agents_cfg.write_text(json.dumps({
+            "limitThreshold": 0.85,
+            "hardLimitThreshold": 1.0,
+            "maxAttempts": 2,
+            "limitCooldownSec": 900,
+            "requireApprovalAgents": [],
+            "agents": [
+                {
+                    "id": "opencode",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('Daily limit reached'); sys.exit(1)"],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.7,
+                },
+                {
+                    "id": "freebuff",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('Free usage limit reached'); sys.exit(1)"],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.4,
+                },
+                {
+                    "id": "agy",
+                    "binary": sys.executable,
+                    "command": [sys.executable, "-c", "print('RESOURCE_EXHAUSTED'); sys.exit(1)"],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 1.1,
+                },
+            ],
+        }))
+        store = tasksd.load_store()
+        t = tasksd.new_task(store, "Pending task", workdir=str(workdir))
+        tasksd.save_store(store)
+        procs = {}
+
+        # opencode -> freebuff -> agy -> all on cooldown, task stays queued (not failed).
+        for expected_agent in ("opencode", "freebuff", "agy"):
+            tasksd.tick(procs)
+            cur = tasksd.load_store()["tasks"][0]
+            self.assertEqual(cur["status"], "running")
+            self.assertEqual(cur["assignee"], expected_agent)
+            procs[t["id"]].wait(timeout=5)
+
+        tasksd.tick(procs)
+        final = tasksd.load_store()["tasks"][0]
+        self.assertEqual(final["status"], "queued")
+        self.assertEqual(final["attempts"], 0)
+        self.assertEqual(final["handoffs"], 3)
+        rt = tasksd.load_runtime()
+        self.assertEqual(set(rt["cooldowns"].keys()), {"opencode", "freebuff", "agy"})
+        self.assertEqual(rt["quotaHits"], {"opencode": 1, "freebuff": 1, "agy": 1})
+
+    def _approval_config(self, opencode_enabled=True):
+        workdir = self.root / "proj"
+        workdir.mkdir(exist_ok=True)
+        self.agents_cfg.write_text(json.dumps({
+            "limitThreshold": 0.85,
+            "hardLimitThreshold": 1.0,
+            "maxAttempts": 2,
+            "requireApprovalAgents": ["agy"],
+            "approvalFallbackAgents": ["opencode", "freebuff"],
+            "agents": [
+                {
+                    "id": "agy",
+                    "name": "Gemini (agy)",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('done by agy\\n')",
+                        "{job_dir}/result.md",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 10.0,
+                    "minComplexity": 4,
+                    "maxComplexity": 5,
+                    "strictMinComplexity": True,
+                },
+                {
+                    "id": "opencode",
+                    "name": "OpenCode",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('opencode:' + sys.argv[2])",
+                        "{job_dir}/result.md", "{model}",
+                    ],
+                    "enabled": opencode_enabled,
+                    "headless": True,
+                    "weight": 5.0,
+                    "minComplexity": 1,
+                    "maxComplexity": 5,
+                    "defaultModel": "weak-model",
+                    "modelsByComplexity": [
+                        {"min": 1, "max": 2, "model": "cheap-model"},
+                        {"min": 3, "max": 5, "model": "best-model"},
+                    ],
+                },
+                {
+                    "id": "freebuff",
+                    "name": "Freebuff",
+                    "binary": sys.executable,
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('done by freebuff\\n')",
+                        "{job_dir}/result.md",
+                    ],
+                    "enabled": True,
+                    "headless": True,
+                    "weight": 2.0,
+                    "minComplexity": 1,
+                    "maxComplexity": 5,
+                },
+            ],
+        }))
+        return workdir
+
+    def test_agy_waits_for_approval_then_starts_after_allow(self):
+        workdir = self._approval_config()
+        store = tasksd.load_store()
+        task = tasksd.new_task(
+            store, "Refactor the entire codebase architecture",
+            notes="Refactor entire codebase architecture", workdir=str(workdir),
+        )
+        tasksd.save_store(store)
+        procs = {}
+
+        tasksd.tick(procs)
+        waiting = tasksd.load_store()["tasks"][0]
+        self.assertEqual(waiting["status"], "queued")
+        self.assertEqual(waiting["approval"]["agent"], "agy")
+        self.assertNotIn(task["id"], procs)
+        self.assertEqual(tasksd.load_runtime().get("running", {}), {})
+
+        tasksd.cmd_approve(type("Args", (), {"id": task["id"]})())
+        approved = tasksd.load_store()["tasks"][0]
+        self.assertNotIn("approval", approved)
+        self.assertEqual(approved["approvedAgent"], "agy")
+
+        tasksd.tick(procs)
+        running = tasksd.load_store()["tasks"][0]
+        self.assertEqual(running["status"], "running")
+        self.assertEqual(running["assignee"], "agy")
+        procs[task["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        done = tasksd.load_store()["tasks"][0]
+        self.assertEqual(done["status"], "done")
+        self.assertEqual((self.state / "jobs" / task["id"] / "result.md").read_text(), "done by agy\n")
+
+    def test_reject_agy_falls_back_to_best_opencode_model(self):
+        workdir = self._approval_config()
+        store = tasksd.load_store()
+        task = tasksd.new_task(
+            store, "Refactor the entire codebase architecture",
+            notes="Refactor entire codebase architecture", workdir=str(workdir),
+        )
+        tasksd.save_store(store)
+        procs = {}
+
+        tasksd.tick(procs)
+        tasksd.cmd_reject(type("Args", (), {"id": task["id"]})())
+        rejected = tasksd.load_store()["tasks"][0]
+        self.assertEqual(rejected["status"], "queued")
+        self.assertIn("agy", rejected["rejectedAgents"])
+        self.assertEqual(rejected["allowedAgents"], ["opencode", "freebuff"])
+        self.assertNotIn("approval", rejected)
+
+        tasksd.tick(procs)
+        running = tasksd.load_store()["tasks"][0]
+        self.assertEqual(running["status"], "running")
+        self.assertEqual(running["assignee"], "opencode")
+        procs[task["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        done = tasksd.load_store()["tasks"][0]
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(
+            (self.state / "jobs" / task["id"] / "result.md").read_text(),
+            "opencode:best-model",
+        )
+
+    def test_reject_agy_uses_freebuff_when_opencode_is_unavailable(self):
+        workdir = self._approval_config(opencode_enabled=False)
+        store = tasksd.load_store()
+        task = tasksd.new_task(
+            store, "Refactor the entire codebase architecture",
+            notes="Refactor entire codebase architecture", workdir=str(workdir),
+        )
+        tasksd.save_store(store)
+        procs = {}
+
+        tasksd.tick(procs)
+        tasksd.cmd_reject(type("Args", (), {"id": task["id"]})())
+        tasksd.tick(procs)
+        running = tasksd.load_store()["tasks"][0]
+        self.assertEqual(running["status"], "running")
+        self.assertEqual(running["assignee"], "freebuff")
+        procs[task["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        done = tasksd.load_store()["tasks"][0]
+        self.assertEqual(done["status"], "done")
+        self.assertEqual((self.state / "jobs" / task["id"] / "result.md").read_text(), "done by freebuff\n")
+
+    def test_handoff_to_agy_halts_for_approval(self):
+        workdir = self._approval_config()
+        cfg = json.loads(self.agents_cfg.read_text())
+        for profile in cfg["agents"]:
+            if profile["id"] == "opencode":
+                profile["weight"] = 20.0
+                profile["command"] = [sys.executable, "-c", "print('Daily limit reached'); sys.exit(1)"]
+            if profile["id"] == "freebuff":
+                profile["enabled"] = False
+        self.agents_cfg.write_text(json.dumps(cfg))
+        store = tasksd.load_store()
+        task = tasksd.new_task(
+            store, "Refactor the entire codebase architecture",
+            notes="Refactor entire codebase architecture", workdir=str(workdir),
+        )
+        tasksd.save_store(store)
+        procs = {}
+
+        tasksd.tick(procs)
+        self.assertEqual(tasksd.load_store()["tasks"][0]["assignee"], "opencode")
+        procs[task["id"]].wait(timeout=5)
+        tasksd.tick(procs)
+        after_handoff = tasksd.load_store()["tasks"][0]
+        self.assertEqual(after_handoff["status"], "queued")
+        self.assertEqual(after_handoff["approval"]["agent"], "agy")
+        self.assertIn("opencode", after_handoff["approval"]["reason"])
+        self.assertNotIn(task["id"], tasksd.load_runtime().get("running", {}))
 
 
 if __name__ == "__main__":

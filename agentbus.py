@@ -310,6 +310,71 @@ def _extract_usage_from_log(log_path: Path) -> dict | None:
     return None
 
 
+def ensure_agent_approved(parent_id: str, cfg: dict, profile: dict, agent: str,
+                          model: str) -> None:
+    """Halt a task's agentbus call until the user allows or rejects the agent."""
+    aid_l = agent.strip().lower()
+    while True:
+        with tasksd.locked():
+            store = tasksd.load_store()
+            task = tasksd.find_task(store, parent_id)
+            if not task:
+                raise SystemExit("The task that asked for this agent no longer exists.")
+            if str(task.get("assignee") or "").strip().lower() == aid_l:
+                return
+            granted = str(task.get("approvedAgent") or "").strip().lower()
+            if granted == aid_l:
+                task.pop("approvedAgent", None)
+                tasksd.add_history(task, "bus-agent-approved", agent=agent)
+                tasksd.save_store(store)
+                return
+            rejected, allowed = tasksd.task_agent_pool_excludes(task)
+            if aid_l in rejected or (allowed and aid_l not in allowed):
+                raise SystemExit(f"Use of {agent} was rejected for this task.")
+            approval = task.get("approval")
+            if not (isinstance(approval, dict) and str(approval.get("agent") or "").strip().lower() == aid_l):
+                if isinstance(approval, dict) and approval.get("agent"):
+                    raise SystemExit("Task already has a different pending approval request.")
+                task["approval"] = {
+                    "agent": agent,
+                    "agentName": str(profile.get("name") or agent),
+                    "model": model,
+                    "reason": f"Task agent {task.get('assignee') or '?'} wants to delegate to {agent}",
+                    "requestedAt": tasksd.now_iso(),
+                }
+                tasksd.add_history(task, "approval-requested", agent=agent, model=model)
+                tasksd.save_store(store)
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            time.sleep(0.5)
+            with tasksd.locked():
+                store = tasksd.load_store()
+                task = tasksd.find_task(store, parent_id)
+                if not task:
+                    raise SystemExit("The task that asked for this agent no longer exists.")
+                approval = task.get("approval")
+                if isinstance(approval, dict) and str(approval.get("agent") or "").strip().lower() == aid_l:
+                    continue
+                rejected, allowed = tasksd.task_agent_pool_excludes(task)
+                if aid_l in rejected or (allowed and aid_l not in allowed):
+                    raise SystemExit(f"Use of {agent} was rejected for this task.")
+                granted = str(task.get("approvedAgent") or "").strip().lower()
+                if granted == aid_l:
+                    task.pop("approvedAgent", None)
+                    tasksd.add_history(task, "bus-agent-approved", agent=agent)
+                    tasksd.save_store(store)
+                    return
+                raise SystemExit(f"Approval request for {agent} was cancelled.")
+        with tasksd.locked():
+            store = tasksd.load_store()
+            task = tasksd.find_task(store, parent_id)
+            if task and (task.get("approval") or {}).get("agent") == agent:
+                task.pop("approval", None)
+                tasksd.add_history(task, "approval-expired", agent=agent)
+                tasksd.save_store(store)
+        raise SystemExit(f"Timed out waiting for approval to use {agent}.")
+
+
 def start_session(agent: str, model: str, prompt: str, cwd: str,
                   timeout: float, complexity: int | None = None,
                   force: bool = False, is_ask: bool = False) -> tuple[str, Path]:
@@ -327,6 +392,13 @@ def start_session(agent: str, model: str, prompt: str, cwd: str,
         raise SystemExit(f"Unknown agent: {agent} (see: agentbus.py agents)")
     model_req = (model or "").strip()
     effective_model = tasksd.resolve_model(profile, complexity=complexity, explicit_model=model_req)
+    if tasksd.agent_requires_approval(profile, cfg):
+        parent_id = os.environ.get("TASKS_TASK_ID", "").strip()
+        if not parent_id:
+            raise SystemExit(
+                f"Use of {agent} needs approval. Run it from a task and approve it in the popup."
+            )
+        ensure_agent_approved(parent_id, cfg, profile, agent, effective_model)
     supports_model = profile_supports_model(profile)
     if model_req and not supports_model:
         print(f"Note: agent {agent!r} has no model option; requested model "

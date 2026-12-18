@@ -37,6 +37,8 @@ PRIORITY_RANK = {"low": 0, "medium": 1, "high": 2}
 PRIORITY_NAMES = ("low", "medium", "high")
 STATUS_ORDER = {"running": 0, "failed": 1, "queued": 2, "paused": 3, "stopped": 4, "done": 5, "split": 5}
 COMPLETED_STATUSES = ("done", "split")
+DEFAULT_APPROVAL_AGENTS = ("agy",)
+DEFAULT_APPROVAL_FALLBACK_AGENTS = ("opencode", "freebuff")
 SCHEDULE_RANKS = (
     ("failed", "high"),
     ("queued", "high"),
@@ -83,13 +85,27 @@ COST_TIER_BONUS = {
 LIMIT_ERROR_MARKERS = (
     "free usage limit reached",
     "usage limit reached",
+    "daily limit reached",
+    "daily usage limit",
+    "weekly limit reached",
+    "monthly limit reached",
+    "session limit reached",
     "rate limit exceeded",
+    "rate limit reached",
     "rate_limit_error",
     "quota exceeded",
+    "quota_exceeded",
+    "exceeded your current quota",
     "insufficient_quota",
-    "429 too many requests",
+    "insufficient credits",
     "credit balance is too low",
     "out of credits",
+    "429 too many requests",
+    "too many requests",
+    "http 429",
+    "resource_exhausted",
+    "resource exhausted",
+    "stopped due to limit/session state",
 )
 
 AUTH_ERROR_MARKERS = (
@@ -407,14 +423,18 @@ def _file_sig(path: Path) -> tuple:
 
 
 def load_agents() -> dict:
-    defaults = {"limitThreshold": 0.85, "pollSeconds": 1.5, "idlePollSeconds": 5.0,
+    defaults = {"limitThreshold": 0.85, "hardLimitThreshold": 1.0,
+                "pollSeconds": 1.5, "idlePollSeconds": 5.0,
                 "maxAttempts": 4, "defaultTimeoutSec": 1800, "limitCooldownSec": 900,
-                "authCooldownSec": 3600, "retryFailedCooldownSec": 120,
+                "limitCooldownMaxSec": 14400, "authCooldownSec": 3600,
+                "retryFailedCooldownSec": 120,
                 "retryBackoffBaseSec": 10, "retryBackoffMaxSec": 300,
                 "requireResultFile": True, "autoSummarizeResult": False,
                 "promptMode": "auto", "includeBusInstructions": "first-run",
                 "allowConcurrentWorkdir": False, "clearOnReboot": True,
                 "retainCompletedHours": 0, "maxCompleted": 0,
+                "requireApprovalAgents": list(DEFAULT_APPROVAL_AGENTS),
+                "approvalFallbackAgents": list(DEFAULT_APPROVAL_FALLBACK_AGENTS),
                 "notifications": False, "agents": []}
     override_env = os.environ.get("TASKS_AGENTS_FILE", "").strip()
     paths = [Path(override_env)] if override_env else [PLUGIN_DIR / "agents.json", user_agents_file()]
@@ -547,7 +567,8 @@ def max_usage_percent(rec: dict) -> float:
 
 
 def agent_status(profile: dict, usage: dict, threshold: float,
-                 rt: dict | None = None, now: float | None = None) -> dict:
+                 rt: dict | None = None, now: float | None = None,
+                 hard_threshold: float = 1.0) -> dict:
     cmd = profile.get("command") or []
     binary = str(profile.get("binary") or (cmd[0] if cmd else "")).strip()
     installed = bool(binary) and shutil.which(binary) is not None
@@ -558,12 +579,15 @@ def agent_status(profile: dict, usage: dict, threshold: float,
     uid = str(rc.get("usageId") or aid) if isinstance(rc, dict) else aid
     rec = usage.get(uid) or usage.get(aid) or {}
     ready = evaluate_ready_check(profile, usage)
-    near = max_usage_percent(rec) >= threshold
+    usage_pct = max_usage_percent(rec)
+    near = usage_pct >= threshold
+    at_limit = usage_pct >= hard_threshold
     if rt is not None:
         now_ts = time.time() if now is None else now
         try:
             if float((rt.get("nearLimitCache") or {}).get(aid, 0) or 0) > now_ts:
                 near = True
+                at_limit = True
         except (TypeError, ValueError):
             pass
         unhealthy = (rt.get("unhealthyAgents") or {}).get(aid)
@@ -580,6 +604,7 @@ def agent_status(profile: dict, usage: dict, threshold: float,
         "headless": headless,
         "ready": ready and enabled and headless,
         "nearLimit": near,
+        "atLimit": at_limit,
     }
 
 
@@ -896,6 +921,43 @@ def _task_in_backoff(task: dict, now: float) -> bool:
         return False
 
 
+def approval_required_agents(cfg: dict) -> set[str]:
+    raw = cfg.get("requireApprovalAgents", list(DEFAULT_APPROVAL_AGENTS))
+    if isinstance(raw, str):
+        raw = [raw]
+    return {str(a).strip().lower() for a in (raw or []) if str(a).strip()}
+
+
+def approval_fallback_agents(cfg: dict) -> list[str]:
+    raw = cfg.get("approvalFallbackAgents", list(DEFAULT_APPROVAL_FALLBACK_AGENTS))
+    if isinstance(raw, str):
+        raw = [raw]
+    out: list[str] = []
+    for item in raw or []:
+        name = str(item).strip().lower()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def agent_requires_approval(profile: dict, cfg: dict) -> bool:
+    """Return True if starting this agent needs an explicit user allow."""
+    required = approval_required_agents(cfg)
+    if not required:
+        return False
+    aid = str(profile.get("id") or "").strip().lower()
+    name = str(profile.get("name") or "").strip().lower()
+    if aid in required or any(req in name for req in required):
+        return True
+    return "antigravity" in aid or "antigravity" in name
+
+
+def task_agent_pool_excludes(task: dict) -> tuple[set[str], set[str]]:
+    rejected = {str(a).strip().lower() for a in (task.get("rejectedAgents") or []) if str(a).strip()}
+    allowed = {str(a).strip().lower() for a in (task.get("allowedAgents") or []) if str(a).strip()}
+    return rejected, allowed
+
+
 def task_has_eligible_agent_now(
     task: dict,
     cfg: dict,
@@ -907,14 +969,23 @@ def task_has_eligible_agent_now(
     now: float | None = None,
 ) -> bool:
     """Return True if at least one agent is eligible for this task right now (ignoring busy/workdir locks)."""
+    if task.get("approval"):
+        return False
     now = time.time() if now is None else now
     threshold = float(cfg.get("limitThreshold", 0.85))
+    hard_threshold = float(cfg.get("hardLimitThreshold", 1.0))
     cooldowns = rt.get("cooldowns") or {}
     pinned = str(task.get("pinnedAgent") or "").strip()
+    rejected_agents, allowed_agents = task_agent_pool_excludes(task)
     for profile in cfg.get("agents", []):
         if not profile.get("enabled", True) or not profile.get("id"):
             continue
-        aid = profile["id"]
+        aid = str(profile["id"])
+        aid_l = aid.lower()
+        if aid_l in rejected_agents:
+            continue
+        if allowed_agents and aid_l not in allowed_agents:
+            continue
         if pinned and aid != pinned:
             continue
         if exclude_agents and aid in exclude_agents:
@@ -924,8 +995,10 @@ def task_has_eligible_agent_now(
                 continue
         except (TypeError, ValueError):
             pass
-        status = statuses[aid] if (statuses and aid in statuses) else agent_status(profile, usage, threshold)
-        if not (status["installed"] and status["ready"]) or status["nearLimit"]:
+        status = statuses[aid] if (statuses and aid in statuses) else agent_status(
+            profile, usage, threshold, rt=rt, now=now, hard_threshold=hard_threshold,
+        )
+        if not (status["installed"] and status["ready"]) or status.get("atLimit"):
             continue
         return True
     return False
@@ -933,6 +1006,7 @@ def task_has_eligible_agent_now(
 
 def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
                  allow_below_min: bool = False,
+                 allow_near_limit: bool = False,
                  exclude_agents: set[str] | None = None,
                  tasks_by_id: dict | None = None,
                  statuses: dict | None = None) -> str | None:
@@ -940,15 +1014,22 @@ def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
     if has_workdir_conflict(task, rt, tasks_map, cfg):
         return None
     threshold = float(cfg.get("limitThreshold", 0.85))
+    hard_threshold = float(cfg.get("hardLimitThreshold", 1.0))
     occupied = running_by_agent(rt)
     cooldowns = rt.get("cooldowns") or {}
     now = time.time()
     pinned = str(task.get("pinnedAgent") or "").strip()
+    rejected_agents, allowed_agents = task_agent_pool_excludes(task)
     best = None
     for profile in cfg.get("agents", []):
         if not profile.get("enabled", True) or not profile.get("id"):
             continue
-        aid = profile["id"]
+        aid = str(profile["id"])
+        aid_l = aid.lower()
+        if aid_l in rejected_agents:
+            continue
+        if allowed_agents and aid_l not in allowed_agents:
+            continue
         if pinned and aid != pinned:
             continue
         if aid in occupied:
@@ -964,8 +1045,12 @@ def choose_agent(store: dict, task: dict, cfg: dict, usage: dict, rt: dict,
         min_c = int(profile.get("minComplexity", 1))
         if not allow_below_min and profile.get("strictMinComplexity") and c < min_c:
             continue
-        status = statuses[aid] if (statuses and aid in statuses) else agent_status(profile, usage, threshold)
-        if not (status["installed"] and status["ready"]) or status["nearLimit"]:
+        status = statuses[aid] if (statuses and aid in statuses) else agent_status(
+            profile, usage, threshold, rt=rt, now=now, hard_threshold=hard_threshold,
+        )
+        if not (status["installed"] and status["ready"]) or status.get("atLimit"):
+            continue
+        if not allow_near_limit and status.get("nearLimit"):
             continue
         score = score_agent(profile, task, usage)
         if best is None or score > best[0] or (score == best[0] and aid < best[1]):
@@ -1232,7 +1317,8 @@ def build_command(profile: dict, *, prompt: str, prompt_file: Path, job_dir: Pat
     return [placeholder_re.sub(lambda m: subs_map[m.group(1)], part) for part in parts]
 
 
-def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, procs: dict) -> None:
+def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, procs: dict,
+               started_near_limit: bool = False) -> None:
     profile = next((p for p in cfg.get("agents", []) if p.get("id") == agent_id), None)
     if not profile:
         return
@@ -1252,6 +1338,8 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
     prompt = build_prompt(task, job, handlers, agent_id=agent_id, cfg=cfg)
     task.pop("lastErrorClass", None)
     task.pop("nextEligibleAt", None)
+    task.pop("approval", None)
+    task.pop("approvedAgent", None)
     prompt_file = job / "prompt.md"
     prompt_file.write_text(prompt)
     model = resolve_model(
@@ -1302,6 +1390,7 @@ def start_task(store: dict, task: dict, agent_id: str, cfg: dict, rt: dict, proc
         "agent": agent_id, "model": model, "pid": proc.pid, "pgid": proc.pid,
         "startTime": proc_start_time(proc.pid),
         "workdir": workdir,
+        "startedNearLimit": bool(started_near_limit),
         "startedAt": time.time(), "logOffset": log_offset,
     }
     procs[task["id"]] = proc
@@ -1480,9 +1569,11 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
     """One scheduler pass. Returns (tasks_changed, has_active_work)."""
     cfg = load_agents()
     threshold = float(cfg.get("limitThreshold", 0.85))
+    hard_threshold = float(cfg.get("hardLimitThreshold", 1.0))
     max_attempts = int(cfg.get("maxAttempts", 4))
     default_timeout = float(cfg.get("defaultTimeoutSec", 1800))
     limit_cooldown = float(cfg.get("limitCooldownSec", 900))
+    limit_cooldown_max = float(cfg.get("limitCooldownMaxSec", max(limit_cooldown, 14400)))
     auth_cooldown = float(cfg.get("authCooldownSec", 3600))
     retry_failed_cooldown = float(cfg.get("retryFailedCooldownSec", 120))
     backoff_base = float(cfg.get("retryBackoffBaseSec", 10))
@@ -1565,7 +1656,7 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
 
         usage = load_usage()
         statuses = {
-            aid: agent_status(profile, usage, threshold, rt=rt, now=now)
+            aid: agent_status(profile, usage, threshold, rt=rt, now=now, hard_threshold=hard_threshold)
             for aid, profile in profiles.items()
         }
 
@@ -1616,11 +1707,25 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                 continue
 
             if alive:
-                # Near its usage limit, or over time: hand the work to another agent.
-                status = statuses.get(agent_id) or {"nearLimit": False}
+                # At hard limit, or near limit when a below-threshold agent is free, or over time: hand off.
+                status = statuses.get(agent_id) or {"nearLimit": False, "atLimit": False}
                 elapsed = time.time() - float(info.get("startedAt", time.time()))
                 timeout = float(profile.get("timeoutSec", default_timeout)) if profile else default_timeout
-                if status.get("nearLimit"):
+                if status.get("atLimit"):
+                    requeue(store, task, agent_id, "handoff-near-limit", rt, procs)
+                    changed = True
+                elif (
+                    status.get("nearLimit")
+                    and not info.get("startedNearLimit")
+                    and choose_agent(
+                        store, task, cfg, usage, rt,
+                        allow_below_min=True,
+                        allow_near_limit=False,
+                        exclude_agents={agent_id},
+                        tasks_by_id=tasks_by_id,
+                        statuses=statuses,
+                    )
+                ):
                     requeue(store, task, agent_id, "handoff-near-limit", rt, procs)
                     changed = True
                 elif elapsed > timeout:
@@ -1650,6 +1755,10 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                     auto_summarized = try_auto_summarize_result(job)
                     result_ok = auto_summarized
             if rc == 0 and result_ok:
+                if isinstance(rt.get("quotaHits"), dict):
+                    rt["quotaHits"].pop(agent_id, None)
+                    if not rt["quotaHits"]:
+                        rt.pop("quotaHits", None)
                 task["status"] = "done"
                 _clear_task_failure_state(task)
                 done_extra = {"agent": agent_id}
@@ -1668,52 +1777,73 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
                 log_tail = read_log_tail(job / "log.txt", int(info_done.get("logOffset", 0)))
                 error_class = classify_failure(rc, log_tail, empty_result=(rc == 0 and not result_ok))
                 if error_class == "quota_limit":
-                    rt["cooldowns"][agent_id] = now_end + limit_cooldown
-                    rt.setdefault("nearLimitCache", {})[agent_id] = now_end + limit_cooldown
+                    hits = int((rt.get("quotaHits") or {}).get(agent_id, 0) or 0) + 1
+                    rt.setdefault("quotaHits", {})[agent_id] = hits
+                    cd = min(limit_cooldown_max, limit_cooldown * (2 ** (hits - 1)))
+                    rt["cooldowns"][agent_id] = now_end + cd
+                    rt.setdefault("nearLimitCache", {})[agent_id] = now_end + cd
                     if agent_id in statuses:
                         statuses[agent_id]["nearLimit"] = True
-                elif error_class in ("auth", "missing_binary"):
-                    rt["cooldowns"][agent_id] = now_end + auth_cooldown
-                    rt.setdefault("unhealthyAgents", {})[agent_id] = {
-                        "reason": error_class,
-                        "at": now_end,
-                        "until": now_end + auth_cooldown,
-                    }
-                    if agent_id in statuses:
-                        statuses[agent_id]["ready"] = False
-                event_name = "failed-empty-result" if rc == 0 else ("retry" if int(task.get("attempts", 0)) < max_attempts else "failed")
-                task["lastErrorClass"] = error_class
-                if error_class == "unknown":
-                    task["unknownFailures"] = int(task.get("unknownFailures", 0)) + 1
-                else:
-                    task.pop("unknownFailures", None)
-                if int(task.get("attempts", 0)) < max_attempts:
+                        statuses[agent_id]["atLimit"] = True
+                    # Quota/rate limits belong to the agent, not the task: hand off without burning attempts.
+                    task["attempts"] = max(0, int(task.get("attempts", 0)) - 1)
+                    task["handoffs"] = int(task.get("handoffs", 0)) + 1
                     task["status"] = "queued"
                     task["lastAgent"] = agent_id
-                    if error_class == "unknown" and int(task.get("unknownFailures", 0)) >= 2 and backoff_base > 0:
-                        delay = min(backoff_max, backoff_base * (2 ** (int(task["unknownFailures"]) - 2)))
-                        if delay > 0:
-                            task["nextEligibleAt"] = now_end + delay
-                    add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
+                    task["lastErrorClass"] = error_class
+                    task.pop("unknownFailures", None)
+                    task.pop("nextEligibleAt", None)
+                    task["order"] = top_order(store, task.get("priority", "medium"), task["id"]) - 1
+                    add_history(task, "handoff-quota-limit", agent=agent_id, exitCode=rc, errorClass=error_class)
                     record_metric(
-                        "task_retry", task,
+                        "task_handoff", task,
                         agent=agent_id, model=run_model,
-                        duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
-                        error_class=error_class,
+                        duration_s=dur_s, bytes_log=bytes_log,
+                        reason="handoff-quota-limit",
                     )
                 else:
-                    task["status"] = "failed"
-                    task["lastAgent"] = agent_id
-                    task["failedAt"] = now_end
-                    task.pop("nextEligibleAt", None)
-                    add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
-                    record_metric(
-                        "task_failed", task,
-                        agent=agent_id, model=run_model,
-                        duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
-                        error_class=error_class,
-                    )
-                    send_notification(cfg, "Task Failed", f"{task['title']} ({agent_id})")
+                    if error_class in ("auth", "missing_binary"):
+                        rt["cooldowns"][agent_id] = now_end + auth_cooldown
+                        rt.setdefault("unhealthyAgents", {})[agent_id] = {
+                            "reason": error_class,
+                            "at": now_end,
+                            "until": now_end + auth_cooldown,
+                        }
+                        if agent_id in statuses:
+                            statuses[agent_id]["ready"] = False
+                    event_name = "failed-empty-result" if rc == 0 else ("retry" if int(task.get("attempts", 0)) < max_attempts else "failed")
+                    task["lastErrorClass"] = error_class
+                    if error_class == "unknown":
+                        task["unknownFailures"] = int(task.get("unknownFailures", 0)) + 1
+                    else:
+                        task.pop("unknownFailures", None)
+                    if int(task.get("attempts", 0)) < max_attempts:
+                        task["status"] = "queued"
+                        task["lastAgent"] = agent_id
+                        if error_class == "unknown" and int(task.get("unknownFailures", 0)) >= 2 and backoff_base > 0:
+                            delay = min(backoff_max, backoff_base * (2 ** (int(task["unknownFailures"]) - 2)))
+                            if delay > 0:
+                                task["nextEligibleAt"] = now_end + delay
+                        add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
+                        record_metric(
+                            "task_retry", task,
+                            agent=agent_id, model=run_model,
+                            duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
+                            error_class=error_class,
+                        )
+                    else:
+                        task["status"] = "failed"
+                        task["lastAgent"] = agent_id
+                        task["failedAt"] = now_end
+                        task.pop("nextEligibleAt", None)
+                        add_history(task, event_name, agent=agent_id, exitCode=rc, errorClass=error_class)
+                        record_metric(
+                            "task_failed", task,
+                            agent=agent_id, model=run_model,
+                            duration_s=dur_s, exit_code=rc, bytes_log=bytes_log,
+                            error_class=error_class,
+                        )
+                        send_notification(cfg, "Task Failed", f"{task['title']} ({agent_id})")
             changed = True
 
         # 2. Start waiting tasks on free agents only (no preemption), in strict
@@ -1726,35 +1856,64 @@ def _tick_impl(procs: dict, daemon_pid: int = 0) -> tuple[bool, bool]:
             sorted_tasks = ordered_tasks(store)
             for target_status, prio in SCHEDULE_RANKS:
                 started_this_rank = False
-                for allow_below_min in (False, True):
-                    for task in sorted_tasks:
-                        if task.get("status") != target_status or task_priority(task) != prio:
-                            continue
-                        if _task_in_backoff(task, now):
-                            continue
-                        exclude = None
-                        if target_status == "failed" and task.get("lastAgent"):
-                            failed_at = float(task.get("failedAt", 0) or 0)
-                            if (now - failed_at) < retry_failed_cooldown:
-                                exclude = {str(task["lastAgent"])}
-                        agent_id = choose_agent(
-                            store, task, cfg, usage, rt,
-                            allow_below_min=allow_below_min,
-                            exclude_agents=exclude,
-                            tasks_by_id=tasks_by_id,
-                            statuses=statuses,
-                        )
-                        if not agent_id:
-                            continue
-                        if target_status == "failed":
-                            task["attempts"] = 0
-                            task["status"] = "queued"
-                            task["assignee"] = ""
-                            _clear_task_failure_state(task)
-                            add_history(task, "retry-idle")
-                        start_task(store, task, agent_id, cfg, rt, procs)
-                        started_this_rank = True
-                        changed = True
+                for allow_near_limit in (False, True):
+                    for allow_below_min in (False, True):
+                        for task in sorted_tasks:
+                            if task.get("status") != target_status or task_priority(task) != prio:
+                                continue
+                            if task.get("approval"):
+                                # Halted until the user allows or rejects this agent.
+                                continue
+                            if _task_in_backoff(task, now):
+                                continue
+                            exclude = None
+                            if target_status == "failed" and task.get("lastAgent"):
+                                failed_at = float(task.get("failedAt", 0) or 0)
+                                if (now - failed_at) < retry_failed_cooldown:
+                                    exclude = {str(task["lastAgent"])}
+                            agent_id = choose_agent(
+                                store, task, cfg, usage, rt,
+                                allow_below_min=allow_below_min,
+                                allow_near_limit=allow_near_limit,
+                                exclude_agents=exclude,
+                                tasks_by_id=tasks_by_id,
+                                statuses=statuses,
+                            )
+                            if not agent_id:
+                                continue
+                            chosen_profile = profiles.get(agent_id, {})
+                            if agent_requires_approval(chosen_profile, cfg):
+                                granted = str(task.get("approvedAgent") or "").strip().lower()
+                                if granted != str(agent_id).strip().lower():
+                                    model_id = resolve_model(
+                                        chosen_profile,
+                                        complexity=int(task.get("complexity", 1)),
+                                        explicit_model=str(task.get("model") or ""),
+                                    )
+                                    prev_agent = str(task.get("lastAgent") or "").strip()
+                                    task["approval"] = {
+                                        "agent": agent_id,
+                                        "agentName": str(chosen_profile.get("name") or agent_id),
+                                        "model": model_id,
+                                        "reason": (f"Handoff from {prev_agent}" if prev_agent else
+                                                   "Best available agent for this task"),
+                                        "requestedAt": now_iso(),
+                                    }
+                                    task.pop("approvedAgent", None)
+                                    add_history(task, "approval-requested", agent=agent_id, model=model_id)
+                                    changed = True
+                                    continue
+                            if target_status == "failed":
+                                task["attempts"] = 0
+                                task["status"] = "queued"
+                                task["assignee"] = ""
+                                _clear_task_failure_state(task)
+                                add_history(task, "retry-idle")
+                            started_nl = bool((statuses.get(agent_id) or {}).get("nearLimit"))
+                            start_task(store, task, agent_id, cfg, rt, procs,
+                                       started_near_limit=started_nl)
+                            started_this_rank = True
+                            changed = True
                 still_waiting = [
                     t for t in store.get("tasks", [])
                     if t.get("status") == target_status and task_priority(t) == prio
@@ -2102,8 +2261,63 @@ def cmd_retry(args) -> int:
         task["attempts"] = 0
         task["status"] = "queued"
         task["assignee"] = ""
+        task.pop("approval", None)
+        task.pop("approvedAgent", None)
         _clear_task_failure_state(task)
         add_history(task, "retry-manual")
+        save_store(store)
+    wake_daemon()
+    print(json.dumps(task))
+    return 0
+
+
+def cmd_approve(args) -> int:
+    with locked():
+        store = load_store()
+        task = find_task(store, args.id)
+        if not task:
+            print(f"Task not found: {args.id}", file=sys.stderr)
+            return 1
+        approval = task.get("approval")
+        if not isinstance(approval, dict) or not approval.get("agent"):
+            print(f"Task has no pending approval request: {args.id}", file=sys.stderr)
+            return 1
+        agent = str(approval.get("agent") or "")
+        task["approvedAgent"] = agent
+        task.pop("approval", None)
+        add_history(task, "approval-allowed", agent=agent, model=str(approval.get("model") or ""))
+        save_store(store)
+    wake_daemon()
+    print(json.dumps(task))
+    return 0
+
+
+def cmd_reject(args) -> int:
+    with locked():
+        store = load_store()
+        task = find_task(store, args.id)
+        if not task:
+            print(f"Task not found: {args.id}", file=sys.stderr)
+            return 1
+        approval = task.get("approval")
+        if not isinstance(approval, dict) or not approval.get("agent"):
+            print(f"Task has no pending approval request: {args.id}", file=sys.stderr)
+            return 1
+        cfg = load_agents()
+        agent = str(approval.get("agent") or "")
+        rejected = sorted(set(task.get("rejectedAgents") or []) | {agent})
+        task["rejectedAgents"] = rejected
+        fallback = approval_fallback_agents(cfg)
+        if fallback:
+            task["allowedAgents"] = fallback
+        if str(task.get("pinnedAgent") or "").strip().lower() == agent.lower():
+            task.pop("pinnedAgent", None)
+        if str(task.get("approvedAgent") or "").strip().lower() == agent.lower():
+            task.pop("approvedAgent", None)
+        task.pop("approval", None)
+        if task.get("status") in ("queued", "failed"):
+            task["status"] = "queued"
+        add_history(task, "approval-rejected", agent=agent)
         save_store(store)
     wake_daemon()
     print(json.dumps(task))
@@ -2126,6 +2340,8 @@ def cmd_pause(args) -> int:
                 save_runtime(rt)
             task["status"] = "paused"
             task["assignee"] = ""
+            task.pop("approval", None)
+            task.pop("approvedAgent", None)
             add_history(task, "paused")
             save_store(store)
         wake_daemon()
@@ -2187,6 +2403,8 @@ def cmd_stop(args) -> int:
         task["assignee"] = ""
         task["attempts"] = 0
         task["handoffs"] = 0
+        task.pop("approval", None)
+        task.pop("approvedAgent", None)
         _clear_task_failure_state(task)
         task.pop("lastAgent", None)
         add_history(task, "stopped")
@@ -2207,6 +2425,8 @@ def cmd_start(args) -> int:
         task["assignee"] = ""
         task["attempts"] = 0
         task["handoffs"] = 0
+        task.pop("approval", None)
+        task.pop("approvedAgent", None)
         _clear_task_failure_state(task)
         add_history(task, "started-manual")
         save_store(store)
@@ -2220,6 +2440,7 @@ def cmd_doctor(args) -> int:
     usage = load_usage()
     rt = load_runtime()
     threshold = float(cfg.get("limitThreshold", 0.85))
+    hard_threshold = float(cfg.get("hardLimitThreshold", 1.0))
     boot_id = read_boot_id()
     boot_method = "env" if os.environ.get("TASKS_BOOT_ID") is not None else (
         "/proc/sys/kernel/random/boot_id" if Path("/proc/sys/kernel/random/boot_id").exists() else "fallback"
@@ -2231,7 +2452,7 @@ def cmd_doctor(args) -> int:
         cmd = p.get("command") or []
         binary = str(p.get("binary") or (cmd[0] if cmd else "")).strip()
         resolved_bin = shutil.which(binary) if binary else None
-        st = agent_status(p, usage, threshold, rt=rt)
+        st = agent_status(p, usage, threshold, rt=rt, hard_threshold=hard_threshold)
         aid = p["id"]
         rc = p.get("readyCheck")
         uid = str(rc.get("usageId") or aid) if isinstance(rc, dict) else aid
@@ -2278,7 +2499,9 @@ def cmd_doctor(args) -> int:
                 "installed" if a["installed"] else "missing",
                 "ready" if a["ready"] else "not-ready",
             ]
-            if a["nearLimit"]:
+            if a.get("atLimit"):
+                flags.append("at-limit")
+            elif a["nearLimit"]:
                 flags.append("near-limit")
             print(f"  - {a['id']} ({a['name']}): {', '.join(flags)} | bin={a['binaryPath'] or a['binary']}")
     return 0
@@ -2288,6 +2511,7 @@ def cmd_agents(_args) -> int:
     cfg = load_agents()
     usage = load_usage()
     threshold = float(cfg.get("limitThreshold", 0.85))
+    hard_threshold = float(cfg.get("hardLimitThreshold", 1.0))
     rt = load_runtime()
     occupied = running_by_agent(rt)
     out = []
@@ -2304,7 +2528,7 @@ def cmd_agents(_args) -> int:
             "strictMinComplexity": bool(p.get("strictMinComplexity", False)),
             "busyWith": occupied.get(p["id"], ""),
             "onCooldown": float((rt.get("cooldowns") or {}).get(p["id"], 0) or 0) > time.time(),
-            **agent_status(p, usage, threshold, rt=rt),
+            **agent_status(p, usage, threshold, rt=rt, hard_threshold=hard_threshold),
         }
         if p.get("defaultModel"):
             entry["defaultModel"] = p["defaultModel"]
@@ -2527,6 +2751,14 @@ def main() -> int:
     p_retry = sub.add_parser("retry")
     p_retry.add_argument("id")
     p_retry.set_defaults(func=cmd_retry)
+
+    p_approve = sub.add_parser("approve")
+    p_approve.add_argument("id")
+    p_approve.set_defaults(func=cmd_approve)
+
+    p_reject = sub.add_parser("reject")
+    p_reject.add_argument("id")
+    p_reject.set_defaults(func=cmd_reject)
 
     p_pause = sub.add_parser("pause")
     p_pause.add_argument("id", nargs="?")

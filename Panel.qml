@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -67,6 +68,21 @@ Panel {
   ]
   property string message: ""
   property var ctlQueue: []
+  property int approvalChoice: 1
+
+  readonly property var pendingApprovalTask: {
+    var list = root.tasks || []
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i] && list[i].approval
+      if (a && a.agent) return list[i]
+    }
+    return null
+  }
+  readonly property var pendingApproval: (root.pendingApprovalTask && root.pendingApprovalTask.approval) || ({})
+  readonly property string approvalAgentId: String(root.pendingApproval.agent || "")
+  readonly property string approvalAgentName: String(root.pendingApproval.agentName || root.pendingApproval.agent || "")
+  readonly property string approvalModel: String(root.pendingApproval.model || "")
+  readonly property string approvalReason: String(root.pendingApproval.reason || "")
 
   ListModel {
     id: taskListModel
@@ -131,6 +147,7 @@ Panel {
       assignee: String(t.assignee || ""),
       parentId: String(t.parentId || ""),
       workdir: String(t.workdir || ""),
+      approvalAgent: String((t.approval && t.approval.agent) || ""),
       complexity: Number(t.complexity || 1),
       attempts: Number(t.attempts || 0),
       handoffs: Number(t.handoffs || 0),
@@ -351,6 +368,23 @@ Panel {
     root.runCtl(["retry", taskId])
   }
 
+  function approveTask(taskId) {
+    if (!taskId) return
+    root.runCtl(["approve", String(taskId)])
+  }
+
+  function rejectTask(taskId) {
+    if (!taskId) return
+    root.runCtl(["reject", String(taskId)])
+  }
+
+  function decideApproval(allow) {
+    var t = root.pendingApprovalTask
+    if (!t) return
+    if (allow) root.approveTask(String(t.id))
+    else root.rejectTask(String(t.id))
+  }
+
   function pauseTask(taskId) {
     root.runCtl(["pause", taskId])
   }
@@ -400,7 +434,8 @@ Panel {
     return p === "high" ? root.urgent : (p === "low" ? root.dim : root.accent)
   }
 
-  function statusLabel(status, assignee) {
+  function statusLabel(status, assignee, approvalAgent) {
+    if (approvalAgent && approvalAgent !== "") return strings.t("statusAwaitingApproval").arg(approvalAgent)
     if (status === "running") return strings.t("statusRunning").arg(assignee || "?")
     if (status === "done") return strings.t("statusDone")
     if (status === "split") return strings.t("statusSplit")
@@ -410,8 +445,8 @@ Panel {
     return assignee ? strings.t("statusQueuedFor").arg(assignee) : strings.t("statusQueued")
   }
 
-  function fullStatusText(status, assignee, parentId) {
-    var base = root.statusLabel(status, assignee)
+  function fullStatusText(status, assignee, parentId, approvalAgent) {
+    var base = root.statusLabel(status, assignee, approvalAgent)
     if (parentId && parentId !== "") {
       return strings.t("statusWithParent").arg(base).arg(parentId)
     }
@@ -446,9 +481,9 @@ Panel {
 
   // Atomic renames replace the watched inode; poll only when open or active.
   Timer {
-    interval: root.opened ? 1500 : 5000
+    interval: (root.opened || root.openCount > 0 || root.runningCount > 0) ? 1500 : 5000
     repeat: true
-    running: root.opened || root.openCount > 0 || root.runningCount > 0
+    running: root.opened || root.openCount > 0 || root.runningCount > 0 || root.pendingApprovalTask !== null
     onTriggered: {
       if (!tasksFile.loading) tasksFile.reload()
       if (!runtimeFile.loading) runtimeFile.reload()
@@ -546,6 +581,239 @@ Panel {
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.ensureDaemon()
       else root.toggle()
+    }
+  }
+
+  // Full-screen approval dialog shown whenever a task wants to use an agent
+  // that needs explicit permission (agy / Antigravity). The task stays halted
+  // until the user chooses Allow or Reject.
+  OverlayWindow {
+    id: approvalOverlay
+    shown: root.pendingApprovalTask !== null
+    WlrLayershell.namespace: "manyeeter-tasks-approval"
+
+    onShownChanged: {
+      if (shown) {
+        root.approvalChoice = 1
+        Qt.callLater(function() { approvalKeys.forceActiveFocus() })
+      }
+    }
+
+    Rectangle {
+      anchors.fill: parent
+      color: Util.alpha(Commons.Color.background, 0.72)
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      onClicked: {}
+    }
+
+    BorderSurface {
+      id: approvalCard
+      readonly property real maxCardHeight: Math.max(Style.space(200), approvalOverlay.height - Style.gapsOut * 2)
+      width: Math.min(Style.space(520), approvalOverlay.width - Style.gapsOut * 2)
+      height: Math.min(approvalColumn.implicitHeight + contentTopInset + contentBottomInset, maxCardHeight)
+      anchors.centerIn: parent
+      radius: Style.cornerRadius
+      color: Commons.Color.popups.background
+      borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
+      padding: Style.spacing.popupPadding
+
+      Item {
+        id: approvalKeys
+        anchors.fill: parent
+        focus: true
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Escape) {
+            root.approvalChoice = 0
+            root.decideApproval(false)
+            event.accepted = true
+          } else if (event.key === Qt.Key_Left || event.text === "h") {
+            root.approvalChoice = 0
+            event.accepted = true
+          } else if (event.key === Qt.Key_Right || event.text === "l") {
+            root.approvalChoice = 1
+            event.accepted = true
+          } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+            root.approvalChoice = root.approvalChoice === 0 ? 1 : 0
+            event.accepted = true
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+            root.decideApproval(root.approvalChoice === 1)
+            event.accepted = true
+          }
+        }
+      }
+
+      Flickable {
+        id: approvalFlick
+        anchors.fill: parent
+        anchors.topMargin: approvalCard.contentTopInset
+        anchors.rightMargin: approvalCard.contentRightInset
+        anchors.bottomMargin: approvalCard.contentBottomInset
+        anchors.leftMargin: approvalCard.contentLeftInset
+        contentWidth: width
+        contentHeight: approvalColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        interactive: contentHeight > height
+
+        Column {
+          id: approvalColumn
+          width: approvalFlick.width
+          spacing: Style.space(8)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalTitle").arg(root.approvalAgentName || root.approvalAgentId)
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            wrapMode: Text.Wrap
+          }
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalHint")
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
+
+          PanelSeparator { foreground: root.foreground }
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: String((root.pendingApprovalTask && root.pendingApprovalTask.title) || "")
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            wrapMode: Text.Wrap
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(12)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("approvalPriority").arg(root.priorityLabel(String((root.pendingApprovalTask && root.pendingApprovalTask.priority) || "medium")))
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("approvalStatus").arg(root.statusLabel(
+                String((root.pendingApprovalTask && root.pendingApprovalTask.status) || "queued"),
+                String((root.pendingApprovalTask && root.pendingApprovalTask.assignee) || ""),
+                ""))
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Item { Layout.fillWidth: true }
+          }
+
+          Text {
+            visible: !!String((root.pendingApprovalTask && root.pendingApprovalTask.workdir) || "")
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalFolder").arg(String((root.pendingApprovalTask && root.pendingApprovalTask.workdir) || ""))
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideMiddle
+          }
+
+          PanelSeparator { foreground: root.foreground }
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalAgent").arg(root.approvalAgentName || root.approvalAgentId)
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            elide: Text.ElideRight
+          }
+
+          Text {
+            visible: root.approvalModel !== ""
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalModel").arg(root.approvalModel)
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideMiddle
+          }
+
+          Text {
+            visible: root.approvalReason !== ""
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalReason").arg(root.approvalReason)
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
+
+          Text {
+            visible: !!String((root.pendingApprovalTask && root.pendingApprovalTask.notes) || "").trim()
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("approvalNotes") + ": " + String((root.pendingApprovalTask && root.pendingApprovalTask.notes) || "").trim()
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+            maximumLineCount: 8
+            elide: Text.ElideRight
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+            Item { Layout.fillWidth: true }
+            Button {
+              text: strings.t("reject")
+              bordered: true
+              selected: root.approvalChoice === 0
+              hasCursor: root.approvalChoice === 0
+              foreground: root.urgent
+              accent: root.urgent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.body
+              horizontalPadding: Style.space(16)
+              verticalPadding: Style.space(8)
+              onClicked: root.decideApproval(false)
+            }
+            Button {
+              text: strings.t("allow")
+              bordered: true
+              selected: root.approvalChoice === 1
+              hasCursor: root.approvalChoice === 1
+              foreground: root.accent
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.body
+              horizontalPadding: Style.space(16)
+              verticalPadding: Style.space(8)
+              onClicked: root.decideApproval(true)
+            }
+          }
+        }
+      }
     }
   }
 
@@ -750,30 +1018,18 @@ Panel {
                 Keys.onEscapePressed: function(event) { event.accepted = true; root.addDetailsOpen = false }
               }
 
-              Rectangle {
+              Button {
                 id: holdChip
-                implicitWidth: holdChipText.implicitWidth + Style.space(16)
-                implicitHeight: holdChipText.implicitHeight + Style.space(8)
-                radius: height / 2
-                color: root.newPaused ? Style.selectedFillFor(root.urgent, root.urgent) : "transparent"
-                border.width: Style.normalBorderWidth
-                border.color: root.newPaused ? root.urgent : root.dim
-                opacity: root.newPaused ? 1 : 0.8
-                Text {
-                  id: holdChipText
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: strings.t("addHold")
-                  color: root.newPaused ? root.urgent : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: root.newPaused
-                }
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.newPaused = !root.newPaused
-                }
+                text: strings.t("addHold")
+                selected: root.newPaused
+                bordered: true
+                foreground: root.newPaused ? root.urgent : root.foreground
+                accent: root.urgent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(8)
+                verticalPadding: Style.space(4)
+                onClicked: root.newPaused = !root.newPaused
               }
             }
 
@@ -787,33 +1043,19 @@ Panel {
                   { key: "medium", label: strings.t("priorityMedium") },
                   { key: "high", label: strings.t("priorityHigh") }
                 ]
-                delegate: Rectangle {
-                  id: prioChip
+                delegate: Button {
                   required property var modelData
-                  readonly property bool selected: root.newPriority === modelData.key
                   readonly property color chipColor: root.priorityColor(modelData.key)
-                  implicitWidth: chipText.implicitWidth + Style.space(16)
-                  implicitHeight: chipText.implicitHeight + Style.space(8)
-                  radius: height / 2
-                  color: selected ? Style.selectedFillFor(chipColor, chipColor) : "transparent"
-                  border.width: Style.normalBorderWidth
-                  border.color: chipColor
-                  opacity: selected ? 1 : 0.75
-                  Text {
-                    id: chipText
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: prioChip.modelData.label
-                    color: prioChip.chipColor
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: prioChip.selected
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.newPriority = prioChip.modelData.key
-                  }
+                  text: modelData.label
+                  selected: root.newPriority === modelData.key
+                  bordered: true
+                  foreground: chipColor
+                  accent: chipColor
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  horizontalPadding: Style.space(8)
+                  verticalPadding: Style.space(4)
+                  onClicked: root.newPriority = modelData.key
                 }
               }
 
@@ -957,6 +1199,7 @@ Panel {
     required property string assignee
     required property string parentId
     required property string workdir
+    required property string approvalAgent
     required property int complexity
     required property int attempts
     required property int handoffs
@@ -980,55 +1223,26 @@ Panel {
         spacing: Style.space(6)
 
         // Priority dropdown trigger: click to open Low / Medium / High menu.
-        Rectangle {
+        Button {
           id: chip
           readonly property color chipColor: root.priorityColor(row.priority)
           readonly property bool menuOpen: root.priorityMenuOpen && root.priorityMenuTaskId === row.taskId
-          implicitWidth: chipRow.implicitWidth + Style.space(14)
-          implicitHeight: chipRow.implicitHeight + Style.space(6)
-          radius: height / 2
-          color: (chipMouse.containsMouse || chip.activeFocus || chip.menuOpen)
-            ? Style.hoverFillFor(chip.chipColor, chip.chipColor)
-            : "transparent"
-          border.width: Style.normalBorderWidth
-          border.color: chip.chipColor
-          activeFocusOnTab: true
-
-          Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-                || event.key === Qt.Key_Space || event.key === Qt.Key_Down) {
-              root.openPriorityMenu(row, chip)
-              event.accepted = true
-            }
-          }
-
-          Row {
-            id: chipRow
-            anchors.centerIn: parent
-            spacing: Style.space(4)
-            Text {
-              id: chipLabel
-              textFormat: Text.PlainText
-              text: root.priorityLabel(row.priority)
-              color: chip.chipColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: row.priority === "high"
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: "󰅀"
-              color: chip.chipColor
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-          }
-          MouseArea {
-            id: chipMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.openPriorityMenu(row, chip)
+          text: root.priorityLabel(row.priority)
+          iconText: "󰅀"
+          iconSize: Style.font.caption
+          bordered: true
+          focusable: true
+          hasCursor: chip.menuOpen
+          foreground: chipColor
+          accent: chipColor
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(8)
+          verticalPadding: Style.space(4)
+          onClicked: root.openPriorityMenu(row, chip)
+          Keys.onDownPressed: function(event) {
+            root.openPriorityMenu(row, chip)
+            event.accepted = true
           }
         }
 
@@ -1050,14 +1264,32 @@ Panel {
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: root.fullStatusText(row.status, row.assignee, row.parentId)
-            color: row.status === "failed" ? root.urgent : root.dim
+            text: root.fullStatusText(row.status, row.assignee, row.parentId, row.approvalAgent)
+            color: (row.status === "failed" || row.approvalAgent !== "") ? root.urgent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
           }
         }
 
+        PanelActionButton {
+          visible: row.approvalAgent !== ""
+          iconText: "󰄬"
+          tooltipText: strings.t("allow")
+          foreground: root.accent
+          hoverColor: root.accent
+          fontFamily: root.fontFamily
+          onClicked: root.approveTask(row.taskId)
+        }
+        PanelActionButton {
+          visible: row.approvalAgent !== ""
+          iconText: "󰅖"
+          tooltipText: strings.t("reject")
+          foreground: root.urgent
+          hoverColor: root.urgent
+          fontFamily: root.fontFamily
+          onClicked: root.rejectTask(row.taskId)
+        }
         PanelActionButton {
           visible: row.status === "failed"
           iconText: "󰑐"
@@ -1353,33 +1585,19 @@ Panel {
               { key: "medium", label: strings.t("priorityMedium") },
               { key: "high", label: strings.t("priorityHigh") }
             ]
-            delegate: Rectangle {
-              id: editChip
+            delegate: Button {
               required property var modelData
-              readonly property bool selected: root.editPriority === modelData.key
               readonly property color chipColor: root.priorityColor(modelData.key)
-              implicitWidth: editChipText.implicitWidth + Style.space(16)
-              implicitHeight: editChipText.implicitHeight + Style.space(8)
-              radius: height / 2
-              color: selected ? Style.selectedFillFor(chipColor, chipColor) : "transparent"
-              border.width: Style.normalBorderWidth
-              border.color: chipColor
-              opacity: selected ? 1 : 0.75
-              Text {
-                id: editChipText
-                anchors.centerIn: parent
-                textFormat: Text.PlainText
-                text: editChip.modelData.label
-                color: editChip.chipColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: editChip.selected
-              }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.editPriority = editChip.modelData.key
-              }
+              text: modelData.label
+              selected: root.editPriority === modelData.key
+              bordered: true
+              foreground: chipColor
+              accent: chipColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(4)
+              onClicked: root.editPriority = modelData.key
             }
           }
 

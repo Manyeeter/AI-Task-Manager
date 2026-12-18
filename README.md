@@ -17,6 +17,7 @@ An Omarchy bar widget and Python scheduler daemon that maintains a persistent ta
 - **Per-Workdir Concurrency Lock:** Prevents multiple agents from running concurrently in the same or overlapping (parent/child) project folders unless `allowConcurrentWorkdir: true` is configured.
 - **Strict Priority Queue (No Preemption):** Running tasks are never interrupted; waiting tasks start in strict order: `Failed High > High > Failed Medium > Medium > Failed Low > Low`.
 - **Quota & Timeout Handoff:** Monitors usage limits in `$XDG_STATE_HOME/omarchy/agents/usage/`. When an agent reaches `limitThreshold` (`0.85` by default) or exceeds its timeout, the daemon stops it, records `lastAgent` and `handoffs` (without consuming failure `attempts`), and re-queues the task at the top of its priority band so another agent can continue from `progress.md`.
+- **Agent Approval Gate:** When the next best agent for a task is in `requireApprovalAgents` (default `["agy"]`), the daemon halts the task and shows a full-screen popup with the task details and **Allow** / **Reject** buttons. This applies to the first start and to any later handoff or retry that would switch to `agy`. **Allow** starts it once on that agent; **Reject** adds the agent to `rejectedAgents`, limits the task to `approvalFallbackAgents` (default `["opencode", "freebuff"]`), and keeps it queued so the best available fallback agent runs it. Set `requireApprovalAgents` to `[]` to disable the gate.
 - **Automatic Task Splitting:** Top-level tasks that are too large for one agent can be split by the assigned agent writing `split.json`, turning subtasks into queued child tasks (subtasks cannot be split again; invalid `split.json` files are moved to `split.invalid`).
 - **Result Verification & Retries:** Verifies `result.md` is non-empty on `rc == 0` when `requireResultFile` is enabled (`failed-empty-result` otherwise), retries up to `maxAttempts` (`4` by default), and applies cooldowns on rate-limit errors in the log tail (`limitCooldownSec`) and recently failed agents (`retryFailedCooldownSec`).
 - **Cross-Platform Reboot Safety & Retention:** Verifies kernel `bootId` and per-PID start times before signaling processes from `runtime.json`, and supports configurable completed-task retention (`clearOnReboot`, `retainCompletedHours`, `maxCompleted`) with automatic `jobs/<id>/` cleanup.
@@ -102,6 +103,8 @@ python3 "$P" edit t1 --status queued
 
 # Retry, pause, stop, or resume
 python3 "$P" retry t1
+python3 "$P" approve t1      # allow the pending agent for this task
+python3 "$P" reject t1       # reject the pending agent and use opencode/freebuff
 python3 "$P" pause t1        # pause a single task (keeps progress)
 python3 "$P" resume t1       # resume a paused task
 python3 "$P" stop t1         # stop a task and delete its progress
@@ -135,6 +138,8 @@ python3 "$P" stop
 | `edit` | `<id>` `[--title TEXT]` `[--notes TEXT]` `[--priority ...]` `[--workdir PATH]` `[--status queued\|paused\|stopped\|done\|failed\|split]` `[--agent ID]` `[--model MODEL]` | Update task fields, recompute complexity, and stop running process if status leaves `running` |
 | `priority` | `<id>` `<low\|medium\|high>` | Shorthand to update a task's priority |
 | `retry` | `<id>` | Reset `attempts` and re-queue a failed or completed task |
+| `approve` | `<id>` | Allow the agent named in the task's pending approval request |
+| `reject` | `<id>` | Reject the pending agent, keep the task queued, and limit it to `approvalFallbackAgents` |
 | `pause` | `[id]` | Pause a single task (`id`) or pause the global scheduler queue |
 | `resume` | `[id]` | Resume a paused task (`id`) or resume the global scheduler queue |
 | `stop` | `[id]` | Stop a task, delete its `jobs/<id>/` progress, and mark it `stopped` (no `id` stops the daemon) |

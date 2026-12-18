@@ -72,5 +72,17 @@
   "inspectLogs": "Recent log",
   "inspectEmpty": "No output recorded yet.",
   "dismiss": "Dismiss",
-  "commandFailed": "Command failed (exit %1)"
+  "commandFailed": "Command failed (exit %1)",
+  "statusAwaitingApproval": "Waiting for approval: %1",
+  "approvalTitle": "Allow %1 to run this task?",
+  "approvalHint": "The task is halted until you choose Allow or Reject.",
+  "approvalPriority": "Priority: %1",
+  "approvalStatus": "Status: %1",
+  "approvalFolder": "Project folder: %1",
+  "approvalAgent": "Agent: %1",
+  "approvalModel": "Model: %1",
+  "approvalReason": "Reason: %1",
+  "approvalNotes": "Notes",
+  "allow": "Allow",
+  "reject": "Reject"
 }

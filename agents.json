@@ -3,6 +3,8 @@
   "pollSeconds": 1.5,
   "maxAttempts": 4,
   "defaultTimeoutSec": 1800,
+  "requireApprovalAgents": ["agy"],
+  "approvalFallbackAgents": ["opencode", "freebuff"],
   "agents": [
     {
       "id": "freebuff",
